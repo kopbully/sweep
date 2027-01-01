@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/kopbully/sweep/stargazers"><img src="https://img.shields.io/github/stars/kopbully/sweep?style=social" alt="Stars"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2013%2B-blue" alt="平台">
+  <a href="https://github.com/kopbully/sweep/releases/latest"><img src="https://img.shields.io/badge/下载-通用版%20Intel%20%2B%20Apple%20Silicon-2ea043" alt="下载通用版"></a>
   <img src="https://img.shields.io/badge/Swift-5.9-FA7343?logo=swift&logoColor=white" alt="Swift">
   <img src="https://img.shields.io/github/license/kopbully/sweep" alt="许可证">
   <img src="https://img.shields.io/github/last-commit/kopbully/sweep" alt="最近提交">
@@ -119,7 +120,7 @@ Sweep 是一个 **完全在本机运行** 的 macOS 空间管家，把「腾空�
 
 ## 5 秒上手
 
-1. **跑起来**：`swift build && .build/debug/Sweep` 直接起 GUI；或 `zsh Scripts/make_app.sh` 直接打包安装到 `/Applications/Sweep.app`（要求 macOS 13+，装 Command Line Tools 即可，无需完整 Xcode）。源码树不再产出第二份 `.app`。
+1. **跑起来**：直接下载 [最新版通用二进制](https://github.com/kopbully/sweep/releases/latest) 的 `Sweep-<版本>-universal.zip`，解压后把 `Sweep.app` 拖进「应用程序」即可——**一份安装包同时支持 Intel 与 Apple Silicon**（macOS 13+）。想从源码构建：`swift build && .build/debug/Sweep` 直接起 GUI；或 `zsh Scripts/make_app.sh` 打包安装到 `/Applications/Sweep.app`（装 Command Line Tools 即可，无需完整 Xcode）。源码树不再产出第二份 `.app`。
 2. **看状态**：打开默认在「监控」，CPU / 内存 / 磁盘 / 流量 / 电池每秒刷新；磁盘飘红就点「分析」看是谁占着空间。
 3. **腾空间**：进「清理」一键清掉可重建缓存；进「大文件 / 重复文件」挑大的、重复的批量移入废纸篓。
 4. **卸应用**：进「卸载」，本体连同 `~/Library` 残留一起进废纸篓，不留尾巴。
