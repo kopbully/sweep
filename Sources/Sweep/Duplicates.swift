@@ -16,13 +16,34 @@ struct DuplicateGroup: Identifiable, Hashable {
     let id: String          // size + 摘要
     let size: Int64
     let files: [DuplicateFile]
+    /// 相似图片各组体积不同，用实际可释放字节覆盖默认的「体积 × (数量-1)」
+    var wastedOverride: Int64? = nil
 
-    var wasted: Int64 { size * Int64(max(files.count - 1, 0)) }
+    var wasted: Int64 { wastedOverride ?? size * Int64(max(files.count - 1, 0)) }
     /// 默认保留修改时间最早、路径最短的那一份
     var keeper: DuplicateFile? {
         files.min {
             if $0.modified != $1.modified { return ($0.modified ?? .distantFuture) < ($1.modified ?? .distantFuture) }
             return $0.path.count < $1.path.count
+        }
+    }
+}
+
+enum DuplicateMode: String, CaseIterable, Identifiable {
+    case exact
+    case similarPhotos
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .exact: return "完全相同"
+        case .similarPhotos: return "相似图片"
+        }
+    }
+    var hint: String {
+        switch self {
+        case .exact: return "逐字节完全一致的文件"
+        case .similarPhotos: return "内容相似的图片（缩放/格式不同也算）"
         }
     }
 }
@@ -192,9 +213,13 @@ enum DuplicateScanner {
 
 @MainActor
 final class DuplicatesEngine: ObservableObject {
+    @Published var mode: DuplicateMode = .exact
     @Published var minimum: DuplicateMinimum = .mb1
-    @Published private(set) var groups: [DuplicateGroup] = []
+    /// 组列表：setter 供测试注入与单项删除后的重组使用
+    @Published var groups: [DuplicateGroup] = []
     @Published private(set) var selected: Set<String> = []
+    /// 左滑保留：标记后不参与批量移除，也不被「移除所选副本」带走
+    @Published private(set) var kept: Set<String> = []
     @Published private(set) var scanning = false
     @Published private(set) var hasScanned = false
     @Published private(set) var phase = ""
@@ -216,6 +241,7 @@ final class DuplicatesEngine: ObservableObject {
     func scan() {
         guard !scanning else { return }
         let minSize = minimum.rawValue
+        let mode = self.mode
         let token = CleanupCancellationToken()
         self.token = token
         scanning = true
@@ -223,15 +249,28 @@ final class DuplicatesEngine: ObservableObject {
         completed = 0
         total = 0
         selected = []
-        message = "正在按大小分组，随后逐字节校验。"
+        message = mode == .exact
+            ? "正在按大小分组，随后逐字节校验。"
+            : "正在查找图片并计算感知哈希（缩放后比较）。"
         task = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                DuplicateScanner.scan(minSize: minSize, cancellation: token) { phase, done, all in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.scanning else { return }
-                        self.phase = phase
-                        self.completed = done
-                        self.total = all
+                if mode == .similarPhotos {
+                    SimilarPhotoScanner.scan(minSize: minSize, cancellation: token) { phase, done, all in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.scanning else { return }
+                            self.phase = phase
+                            self.completed = done
+                            self.total = all
+                        }
+                    }
+                } else {
+                    DuplicateScanner.scan(minSize: minSize, cancellation: token) { phase, done, all in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.scanning else { return }
+                            self.phase = phase
+                            self.completed = done
+                            self.total = all
+                        }
                     }
                 }
             }.value
@@ -247,10 +286,11 @@ final class DuplicatesEngine: ObservableObject {
             self.selected = Set(result.flatMap { group in
                 group.files.filter { $0.id != group.keeper?.id }.map(\.id)
             })
+            let label = mode == .similarPhotos ? "组相似图片" : "组重复"
             self.message = result.isEmpty
-                ? "没有发现重复文件。"
-                : "发现 \(result.count) 组重复，可释放约 \(self.wasted.bytesText)。默认保留每组最早的一份。"
-            OperationsLog.write("DUP SCAN groups=\(result.count) min=\(minSize)")
+                ? "没有发现\(mode == .similarPhotos ? "相似图片" : "重复文件")。"
+                : "发现 \(result.count) \(label)，可释放约 \(self.wasted.bytesText)。默认保留每组最早的一份。"
+            OperationsLog.write("DUP SCAN mode=\(mode.rawValue) groups=\(result.count) min=\(minSize)")
         }
     }
 
@@ -263,6 +303,36 @@ final class DuplicatesEngine: ObservableObject {
 
     func toggle(_ path: String) {
         if selected.contains(path) { selected.remove(path) } else { selected.insert(path) }
+    }
+
+    /// 左滑保留：取消选中并标记「已保留」，不参与批量移除。
+    func keep(_ file: DuplicateFile) {
+        selected.remove(file.id)
+        kept.insert(file.id)
+        message = "已保留「\(file.name)」，不会参与移除。"
+    }
+
+    /// 右滑删除：单个副本移入废纸篓（可恢复）。每组保留份（最早那份）永不被删除。
+    func trashOne(_ file: DuplicateFile) {
+        guard let group = groups.first(where: { $0.files.contains(file) }),
+              group.keeper?.id != file.id else { return }
+        let result = Remover.remove([file.path], mode: .trash)
+        guard result.removed > 0 else {
+            message = "「\(file.name)」未能移入废纸篓：受保护或已被占用，已保留原位。"
+            return
+        }
+        groups = groups.compactMap { g in
+            guard g.id == group.id else { return g }
+            let left = g.files.filter { $0.id != file.id }
+            guard left.count > 1 else { return nil }
+            return DuplicateGroup(id: g.id, size: g.size, files: left,
+                                  wastedOverride: g.wastedOverride)
+        }
+        selected.remove(file.id)
+        message = "已把「\(file.name)」移入废纸篓，约 \(file.size.bytesText)。"
+        OperationHistory.record(kind: .duplicate,
+                                summary: "重复文件清理：单项移除 1 个副本",
+                                bytes: file.size, count: 1)
     }
 
     func isKeeper(_ file: DuplicateFile, in group: DuplicateGroup) -> Bool {
@@ -278,7 +348,8 @@ final class DuplicatesEngine: ObservableObject {
         groups = groups.compactMap { group in
             let left = group.files.filter { !removed.contains($0.path) }
             guard left.count > 1 else { return nil }
-            return DuplicateGroup(id: group.id, size: group.size, files: left)
+            return DuplicateGroup(id: group.id, size: group.size, files: left,
+                                  wastedOverride: group.wastedOverride)
         }
         selected = selected.subtracting(removed)
         message = "已移入废纸篓 \(result.removed) 个副本，约 \(bytes.bytesText)；\(result.failed) 个被跳过。"
@@ -301,15 +372,18 @@ struct DuplicatesView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Space.s300) {
-                PageHeader("重复文件", subtitle: "先按大小分桶，再比对首尾摘要，最后整文件校验。只有内容完全一致的文件才会被归为一组，默认保留每组修改时间最早的一份。") {
+                PageHeader("重复文件", subtitle: "「完全相同」逐字节校验；「相似图片」用感知哈希找出缩放或格式不同的近似图片。默认保留每组修改时间最早的一份。") {
                     if engine.scanning {
                         SweepButton(.secondary, title: "停止", systemImage: "stop") { engine.cancel() }
                     } else {
-                        SweepButton(.primary, title: "开始查找", systemImage: "doc.on.doc") { engine.scan() }
-                            .pulseGlow(engine.groups.isEmpty)
+                        SweepButton(.primary, title: "开始查找", systemImage: "doc.on.doc") {
+                            startScan()
+                        }
+                        .pulseGlow(engine.groups.isEmpty)
                     }
                 }
 
+                modePicker
                 controls
                 if engine.scanning { progressPanel }
                 if let message = engine.message {
@@ -327,6 +401,23 @@ struct DuplicatesView: View {
         } message: {
             Text("将移走 \(engine.selected.count) 个副本，约 \(engine.selectedBytes.bytesText)。每组至少保留一份，文件进入废纸篓可恢复。")
         }
+    }
+
+    private var modePicker: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: Space.s100) {
+                Text("查找方式").font(Typo.f(Typo.xs)).foregroundStyle(Theme.textSecondary)
+                SegmentedBar(items: DuplicateMode.allCases,
+                             title: { $0.title },
+                             selection: $engine.mode)
+                Text(engine.mode.hint).font(Typo.f(Typo.xs)).foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .onChange(of: engine.mode) { _ in engine.cancel() }
+    }
+
+    private func startScan() {
+        engine.scan()
     }
 
     private var controls: some View {
@@ -388,9 +479,13 @@ struct DuplicatesView: View {
                 }
             }
         } else {
-            ForEach(Array(engine.groups.enumerated()), id: \.element.id) { index, group in
-                groupPanel(group)
-                    .staggerIn(index)
+            VStack(spacing: 0) {
+                SwipeHintBar()
+                    .padding(.bottom, Space.s75)
+                ForEach(Array(engine.groups.enumerated()), id: \.element.id) { index, group in
+                    groupPanel(group)
+                        .staggerIn(index)
+                }
             }
         }
     }
@@ -409,7 +504,16 @@ struct DuplicatesView: View {
                 .padding(.vertical, Space.s75)
 
                 ForEach(Array(group.files.enumerated()), id: \.element.id) { index, file in
-                    fileRow(file, group: group)
+                    if engine.isKeeper(file, in: group) {
+                        fileRow(file, group: group)
+                    } else {
+                        SwipeDecisionRow(
+                            onDelete: { engine.trashOne(file) },
+                            onKeep: { engine.keep(file) }
+                        ) {
+                            fileRow(file, group: group)
+                        }
+                    }
                     if index < group.files.count - 1 {
                         Rectangle().fill(Theme.border).frame(height: 1).padding(.leading, 28)
                     }
@@ -439,6 +543,7 @@ struct DuplicatesView: View {
                 HStack(spacing: Space.s50) {
                     Text(file.name).font(Typo.f(Typo.sm, .medium)).foregroundStyle(Theme.textPrimary).lineLimit(1)
                     if keeper { Tag(text: "保留", tone: .accent) }
+                    if engine.kept.contains(file.id) { Tag(text: "已保留", tone: .accent, icon: "hand.raised") }
                 }
                 Text(shortPath(file.path))
                     .font(Typo.mono(Typo.xs)).foregroundStyle(Theme.textMuted)

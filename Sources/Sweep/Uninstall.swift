@@ -36,6 +36,7 @@ final class UninstallEngine: ObservableObject {
     @Published var apps: [InstalledApp] = []
     @Published var loading = false
     @Published var selectedPaths: Set<String> = []
+    @Published var kept: Set<String> = []
     @Published var leftoversForApp: [AppObject] = []
     @Published var leftoverAppName: String? = nil
     @Published var scanningLeftovers = false
@@ -67,14 +68,27 @@ final class UninstallEngine: ObservableObject {
     // MARK: 选择
 
     func toggle(_ id: String) {
-        if selectedPaths.contains(id) { selectedPaths.remove(id) } else { selectedPaths.insert(id) }
+        if selectedPaths.contains(id) {
+            selectedPaths.remove(id)
+        } else {
+            selectedPaths.insert(id)
+            kept.remove(id)
+        }
     }
 
     func selectAll(_ list: [InstalledApp]) {
-        selectedPaths.formUnion(list.map(\.id))
+        selectedPaths.formUnion(list.filter { !kept.contains($0.id) }.map(\.id))
     }
 
     func clearSelection() { selectedPaths.removeAll() }
+
+    /// 左滑保留：取消选中并标记「已保留」，不会被批量卸载带走。
+    func keep(_ app: InstalledApp) {
+        selectedPaths.remove(app.id)
+        kept.insert(app.id)
+        lastMessage = "已保留「\(app.name)」，不会参与卸载。"
+        lastMessageIsWarning = false
+    }
 
     // MARK: 扫描
 
@@ -92,9 +106,9 @@ final class UninstallEngine: ObservableObject {
                 for kid in kids.sorted() {
                     let full = root + "/" + kid
                     if kid.hasSuffix(".app") { bundles.append(full); continue }
-                    // Utilities、厂商目录里再翻一层
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue,
+                    // Utilities、厂商目录里再翻一层；父目录必须是真实目录，不能跟随 symlink。
+                    var st = stat()
+                    guard lstat(full, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
                           let sub = try? fm.contentsOfDirectory(atPath: full) else { continue }
                     for s in sub.sorted() where s.hasSuffix(".app") { bundles.append(full + "/" + s) }
                 }
@@ -120,11 +134,33 @@ final class UninstallEngine: ObservableObject {
         }
     }
 
+    static func isApplicationPathAllowed(_ path: String) -> Bool {
+        let lexical = (path as NSString).standardizingPath
+        let canonical = PathSafety.canonicalPathPreservingFinalSymlink(lexical)
+        let roots = ["/Applications", NSHomeDirectory() + "/Applications"]
+        return roots.contains { root in
+            PathSafety.isStrictDescendant(lexical, of: root)
+                && PathSafety.isStrictDescendant(canonical, of: root)
+        }
+    }
+
     /// 读取单个 .app 的元信息。为了验证脚本能复用，这里不做 private。
-    static func inspect(path full: String) -> InstalledApp? {
+    /// 最终 symlink 只作为“已安装签名”读取，不会被卸载列表选中；它的目标也必须留在应用目录内。
+    static func inspect(path full: String, allowFinalSymlink: Bool = false) -> InstalledApp? {
         let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue else { return nil }
+        guard isApplicationPathAllowed(full) else { return nil }
+        var st = stat()
+        guard lstat(full, &st) == 0 else { return nil }
+        let kind = st.st_mode & S_IFMT
+        if kind == S_IFLNK {
+            guard allowFinalSymlink else { return nil }
+            let resolved = URL(fileURLWithPath: full).resolvingSymlinksInPath().path
+            guard isApplicationPathAllowed(resolved) else { return nil }
+            var target = stat()
+            guard stat(resolved, &target) == 0, target.st_mode & S_IFMT == S_IFDIR else { return nil }
+        } else if kind != S_IFDIR {
+            return nil
+        }
 
         var bundleID = ""
         var version = ""
@@ -208,9 +244,10 @@ final class UninstallEngine: ObservableObject {
         var appBytes: Int64 = 0
         var leftoverCount = 0
         var leftoverBytes: Int64 = 0
+        var leftoverFailed = 0
 
         var total: Int64 { appBytes + leftoverBytes }
-        var isWarning: Bool { adminRemoved > 0 || !failed.isEmpty }
+        var isWarning: Bool { adminRemoved > 0 || !failed.isEmpty || leftoverFailed > 0 }
 
         var message: String {
             var parts: [String] = []
@@ -220,55 +257,89 @@ final class UninstallEngine: ObservableObject {
                 parts.append("\(failed.count) 个没能删掉：\(failed.prefix(2).joined(separator: "、"))")
             }
             if leftoverCount > 0 { parts.append("带走残留 \(leftoverCount) 项 · \(leftoverBytes.bytesText)") }
+            if leftoverFailed > 0 { parts.append("另有 \(leftoverFailed) 项残留未能移动，已保留原位") }
             return parts.isEmpty ? "没有需要处理的应用。" : parts.joined(separator: "；") + "。"
         }
     }
 
     /// 真正的删除动作，同步执行；调用方负责放到后台队列。
-    /// 应用本体 → 废纸篓（可恢复）；目录不可写时退回一次管理员删除（不可恢复，界面上会说明）。
-    /// 残留一律进废纸篓。
-    static func perform(_ targets: [InstalledApp]) -> Summary {
+    /// 应用本体优先进废纸篓；只有应用本体移除成功后才处理残留。
+    /// 依赖参数用于无副作用回归测试，生产调用使用默认实现。
+    static func perform(
+        _ targets: [InstalledApp],
+        terminate: (InstalledApp) -> Void = { app in
+            guard !app.bundleID.isEmpty else { return }
+            NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID)
+                .first?.terminate()
+        },
+        trashApp: (InstalledApp) -> Bool = { app in
+            guard isApplicationPathAllowed(app.path) else { return false }
+            return Remover.remove([app.path], mode: .trash,
+                                  extraAllow: ["/Applications", NSHomeDirectory() + "/Applications"]).removed == 1
+        },
+        adminRemove: (String) throws -> Void = Remover.adminRemove,
+        leftoversFinder: (InstalledApp) -> [AppObject] = findLeftovers,
+        trashLeftover: (String) -> Bool = { path in
+            Remover.remove([path], mode: .trash).removed == 1
+        },
+        recordHistory: Bool = true
+    ) -> Summary {
         var s = Summary()
 
         for app in targets {
-            if !app.bundleID.isEmpty {
-                NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID)
-                    .first?.terminate()
-            }
+            terminate(app)
 
-            let url = URL(fileURLWithPath: app.path)
-            if (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil {
+            var appRemoved = false
+            if trashApp(app) {
                 s.trashed += 1
                 s.appBytes += app.size
+                appRemoved = true
                 OperationsLog.write("TRASH(app) \(app.path)")
-            } else {
+            } else if isApplicationPathAllowed(app.path) {
+                // 废纸篓失败就尝试管理员删除。不能只看 needsAuth 预检：
+                // /Applications 父目录对用户可写会使 needsAuth=false，但
+                // root:wheel 的应用本体依然无法 trash（Office、百度网盘等）。
                 do {
-                    try Remover.adminRemove(app.path)
+                    try adminRemove(app.path)
                     s.adminRemoved += 1
                     s.appBytes += app.size
+                    appRemoved = true
                 } catch {
                     s.failed.append(app.name)
                     OperationsLog.write("FAIL(uninstall) \(app.path): \(error.localizedDescription)")
                 }
+            } else {
+                s.failed.append(app.name)
+                OperationsLog.write("FAIL(uninstall) \(app.path): 位置不在应用目录内，已拒绝")
             }
 
-            let leftovers = findLeftovers(app: app)
-            guard !leftovers.isEmpty else { continue }
-            let res = Remover.remove(leftovers.map(\.path), mode: .trash)
-            s.leftoverCount += res.removed
-            if res.removed > 0 { s.leftoverBytes += leftovers.reduce(0) { $0 + $1.size } }
+            guard appRemoved else { continue }
+            for leftover in leftoversFinder(app) {
+                if trashLeftover(leftover.path) {
+                    s.leftoverCount += 1
+                    s.leftoverBytes += leftover.size
+                } else {
+                    s.leftoverFailed += 1
+                }
+            }
         }
 
-        // 记录写在 perform 里：UI 与验证脚本走的是同一条链路，历史才不会漏
-        OperationHistory.record(kind: .uninstall,
-                                summary: "卸载 \(targets.count) 个应用：\(targets.map(\.name).prefix(4).joined(separator: "、"))",
-                                bytes: s.total,
-                                count: targets.count)
+        if recordHistory {
+            let successfulApps = s.trashed + s.adminRemoved
+            OperationHistory.record(kind: .uninstall,
+                                    summary: "成功移除 \(successfulApps)/\(targets.count) 个应用：\(targets.map(\.name).prefix(4).joined(separator: "、"))",
+                                    bytes: s.total,
+                                    count: successfulApps)
+        }
         return s
     }
 
     func uninstallSelected() {
-        guard !loading else { return }
+        OperationsLog.write("UI 卸载确认已触发，目标数=\(selectedApps.count)")
+        guard !loading else {
+            OperationsLog.write("UI 卸载被跳过：正在扫描")
+            return
+        }
         loading = true
         lastMessage = nil
         let targets = selectedApps
@@ -279,6 +350,27 @@ final class UninstallEngine: ObservableObject {
             DispatchQueue.main.async {
                 self.loading = false
                 self.selectedPaths.removeAll()
+                self.leftoversForApp = []
+                self.leftoverAppName = nil
+                self.lastMessage = summary.message
+                self.lastMessageIsWarning = summary.isWarning
+                self.load()
+            }
+        }
+    }
+
+    /// 右滑删除后的单项卸载：与批量卸载走同一条 perform 链路（本体进废纸篓 + 残留清理）。
+    func uninstallOne(_ app: InstalledApp) {
+        guard !loading else { return }
+        loading = true
+        lastMessage = nil
+        OperationsLog.write("UI 滑动卸载确认：\(app.name)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let summary = Self.perform([app])
+            DispatchQueue.main.async {
+                self.loading = false
+                self.selectedPaths.remove(app.id)
+                self.kept.remove(app.id)
                 self.leftoversForApp = []
                 self.leftoverAppName = nil
                 self.lastMessage = summary.message
@@ -354,14 +446,14 @@ final class UninstallEngine: ObservableObject {
             for kid in kids {
                 let full = root + "/" + kid
                 if kid.hasSuffix(".app") {
-                    if let app = inspect(path: full), app.bundleID == bundleID { return true }
+                    if let app = inspect(path: full, allowFinalSymlink: true), app.bundleID == bundleID { return true }
                     if names.contains(where: { kid.lowercased().contains($0.lowercased()) }) { return true }
                 } else {
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue,
                           let sub = try? fm.contentsOfDirectory(atPath: full) else { continue }
                     for s in sub where s.hasSuffix(".app") {
-                        if let app = inspect(path: full + "/" + s), app.bundleID == bundleID { return true }
+                        if let app = inspect(path: full + "/" + s, allowFinalSymlink: true), app.bundleID == bundleID { return true }
                     }
                 }
             }
@@ -428,7 +520,7 @@ final class UninstallEngine: ObservableObject {
             for kid in kids {
                 let full = root + "/" + kid
                 if kid.hasSuffix(".app") {
-                    if let app = inspect(path: full), !app.bundleID.isEmpty {
+                    if let app = inspect(path: full, allowFinalSymlink: true), !app.bundleID.isEmpty {
                         sigs.append(AppSignature(bundleID: app.bundleID, name: app.name))
                     }
                 } else {
@@ -436,7 +528,7 @@ final class UninstallEngine: ObservableObject {
                     guard FileManager.default.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue,
                           let sub = try? FileManager.default.contentsOfDirectory(atPath: full) else { continue }
                     for s in sub where s.hasSuffix(".app") {
-                        if let app = inspect(path: full + "/" + s), !app.bundleID.isEmpty {
+                        if let app = inspect(path: full + "/" + s, allowFinalSymlink: true), !app.bundleID.isEmpty {
                             sigs.append(AppSignature(bundleID: app.bundleID, name: app.name))
                         }
                     }
@@ -549,8 +641,12 @@ enum UninstallDiagnostics {
 
 struct UninstallView: View {
     @ObservedObject var engine: UninstallEngine
+    @ObservedObject private var mole = MoleDiagnostics.shared
+    @StateObject private var updater = AppUpdateChecker()
     @State private var search = ""
     @State private var confirmUninstall = false
+    @State private var pendingSwipeApp: InstalledApp? = nil
+    @State private var showUpdater = false
 
     private var filtered: [InstalledApp] {
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -563,7 +659,11 @@ struct UninstallView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Space.s200) {
-                PageHeader("卸载", subtitle: "应用本体搬进废纸篓，顺手把散落的残留一起收走") {
+                PageHeader("卸载", subtitle: "先移除应用本体；成功后再把发现的残留移入废纸篓") {
+                    SweepButton(.quiet, title: "检查更新", systemImage: "sparkle.magnifyingglass") {
+                        showUpdater = true
+                    }
+                    .disabled(engine.loading || updater.checking)
                     SweepButton(.secondary, title: "刷新应用", systemImage: "arrow.clockwise") {
                         engine.load()
                     }
@@ -573,6 +673,8 @@ struct UninstallView: View {
                 controls
                 if let message = engine.lastMessage { resultPanel(message) }
                 listPanel
+                MoleCrossCheckPanel(diag: mole, installed: engine.apps)
+                if showUpdater { updaterPanel }
                 if engine.leftoverAppName != nil { leftoverPanel }
             }
             .padding(Space.s300)
@@ -580,11 +682,24 @@ struct UninstallView: View {
         .onAppear {
             if engine.apps.isEmpty && !engine.loading { engine.load() }
         }
+        .task { await mole.loadApps() }
         .alert("确认卸载？", isPresented: $confirmUninstall) {
             Button("卸载所选", role: .destructive) { engine.uninstallSelected() }
             Button("取消", role: .cancel) {}
         } message: {
             Text(confirmText)
+        }
+        .alert("卸载「\(pendingSwipeApp?.name ?? "")」？", isPresented: Binding(
+            get: { pendingSwipeApp != nil },
+            set: { if !$0 { pendingSwipeApp = nil } }
+        )) {
+            Button("卸载", role: .destructive) {
+                if let app = pendingSwipeApp { engine.uninstallOne(app) }
+                pendingSwipeApp = nil
+            }
+            Button("取消", role: .cancel) { pendingSwipeApp = nil }
+        } message: {
+            Text("应用本体会优先进废纸篓；若无法移入（如 root 权限应用），系统会请求管理员授权并永久删除本体。本体移除成功后，再把它发现的残留移入废纸篓。")
         }
     }
 
@@ -592,9 +707,9 @@ struct UninstallView: View {
         let names = engine.selectedApps.prefix(3).map(\.name).joined(separator: "、")
         let more = engine.selectedPaths.count > 3 ? "等 \(engine.selectedPaths.count) 个应用" : ""
         let auth = engine.selectedApps.contains { $0.needsAuth }
-            ? "其中有应用位于受保护目录，会向你请求一次管理员授权。"
+            ? "其中有应用位于受保护目录，会直接请求管理员授权。"
             : ""
-        return "\(names)\(more)，合计 \(engine.totalSelected.bytesText)。应用本体与发现的残留都会移到废纸篓，可以随时恢复。\(auth)"
+        return "\(names)\(more)，合计 \(engine.totalSelected.bytesText)。应用本体会优先移入废纸篓；若无法移入（例如 root 权限应用），系统会请求管理员授权并永久删除应用本体（不可恢复，且不再尝试移入废纸篓）。只有本体移除成功后才处理残留，残留仍移入废纸篓。\(auth)"
     }
 
     // MARK: 顶部统计与操作
@@ -620,6 +735,7 @@ struct UninstallView: View {
                 }
                 .disabled(engine.selectedPaths.isEmpty)
                 SweepButton(.danger, title: "卸载所选", systemImage: "trash") {
+                    OperationsLog.write("UI 点击卸载所选：选中=\(engine.selectedPaths.count) loading=\(engine.loading)")
                     confirmUninstall = true
                 }
                 .pulseGlow(engine.loading, color: Theme.accentDanger)
@@ -673,6 +789,57 @@ struct UninstallView: View {
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: 更新检查（只读、主动触发）
+
+    private var updaterPanel: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: Space.s100) {
+                HStack {
+                    Label("App 更新检查", systemImage: "sparkle.magnifyingglass")
+                        .font(Typo.f(Typo.sm, .semibold))
+                    Spacer()
+                    if updater.checking {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        SweepButton(.primary, title: "开始检查", systemImage: "arrow.clockwise") {
+                            Task { await updater.check(apps: engine.apps) }
+                        }
+                        .disabled(engine.apps.isEmpty)
+                    }
+                    SweepButton(.quiet, title: "收起", systemImage: "xmark") { showUpdater = false }
+                }
+                Text("读取各应用内的 Sparkle 更新源并比对版本；只检查、不安装、不联网上传任何本地数据。")
+                    .font(Typo.f(Typo.xs)).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let summary = updater.summary {
+                    Text(summary).font(Typo.f(Typo.xs)).foregroundStyle(Theme.textPrimary)
+                }
+                if !updater.results.isEmpty {
+                    Divider()
+                    ForEach(updater.results) { item in
+                        HStack(alignment: .firstTextBaseline, spacing: Space.s75) {
+                            Image(systemName: item.status == .updateAvailable
+                                  ? "arrow.up.circle.fill"
+                                  : (item.status == .failed ? "questionmark.circle" : "checkmark.circle"))
+                                .foregroundStyle(item.status == .updateAvailable
+                                                 ? Theme.accentWarn
+                                                 : (item.status == .failed ? Theme.textMuted : Theme.success))
+                            VStack(alignment: .leading, spacing: Space.s25) {
+                                Text(item.name).font(Typo.f(Typo.xs, .semibold))
+                                if let message = item.message {
+                                    Text(message).font(Typo.f(Typo.xs)).foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            Text(item.installedVersion.isEmpty ? "—" : item.installedVersion)
+                                .font(Typo.f(Typo.xs)).foregroundStyle(Theme.textMuted)
+                        }
+                    }
+                }
             }
         }
     }
@@ -738,9 +905,17 @@ struct UninstallView: View {
                     .frame(height: 220)
             } else {
                 VStack(spacing: 0) {
+                    SwipeHintBar()
+                        .padding(.bottom, Space.s75)
                     ForEach(Array(filtered.enumerated()), id: \.element.id) { index, app in
-                        row(app)
-                            .staggerIn(index)
+                        SwipeDecisionRow(
+                            onDelete: { pendingSwipeApp = app },
+                            onKeep: { engine.keep(app) },
+                            onTap: { engine.toggle(app.id) }
+                        ) {
+                            row(app)
+                        }
+                        .staggerIn(index)
                         if index < filtered.count - 1 {
                             Rectangle().fill(Theme.border).frame(height: 1).padding(.leading, 40)
                         }
@@ -781,6 +956,9 @@ struct UninstallView: View {
                             .background(RoundedRectangle(cornerRadius: 4).fill(Theme.surfaceRaised))
                     }
                     if app.needsAuth { Tag(text: "需授权") }
+                    if engine.kept.contains(app.id) {
+                        Tag(text: "已保留", tone: .accent, icon: "hand.raised")
+                    }
                 }
                 Text(shortPath(app.path))
                     .font(Typo.mono(Typo.xs))
@@ -808,8 +986,6 @@ struct UninstallView: View {
         .padding(.horizontal, Space.s100)
         .padding(.vertical, Space.s75)
         .rowBackground(selected: selected)
-        .contentShape(Rectangle())
-        .onTapGesture { engine.toggle(app.id) }
     }
 
     private func shortPath(_ path: String) -> String {
@@ -866,7 +1042,7 @@ struct UninstallView: View {
                     .padding(.vertical, 2)
                 }
 
-                Text("这些残留会在卸载时一起进废纸篓，不用单独操作。")
+                Text("只有应用本体成功移除后，这些残留才会一起进入废纸篓。")
                     .font(Typo.f(Typo.xs))
                     .foregroundStyle(Theme.textMuted)
                     .padding(.top, Space.s25)

@@ -1,13 +1,16 @@
 import Foundation
 
-/// 家目录之外的已知空间占用：清理器本身的安全边界只在 home 内，
-/// 这些位置单独报告体积，是否移除由用户逐项决定。
+/// 已知的大块空间占用：清理引擎的保守安全策略（符号链接拒删等）覆盖不到、
+/// 或位于 home 之外的位置，单独报告体积，是否移除由用户逐项决定。
 struct SystemLeftover: Identifiable, Equatable {
     enum Kind: Equatable {
         /// 系统升级残留（需要管理员授权才能删）
         case adminStaging
         /// 更新器留下的临时签名副本（属主是当前用户，可直接删）
         case userTempClone
+        /// Agent 工具的数据目录（含指向共享资源的符号链接；
+        /// FileManager.removeItem 只解除链接本身，不会删到链接目标）
+        case agentData
         /// 仅展示，不建议由工具删除（系统自管）
         case infoOnly
     }
@@ -47,6 +50,11 @@ enum SystemLeftovers {
                            detail: "浏览器更新器反复复制自身的残留，可安全清理",
                            path: updaterCloneRoot(tempDirectory: tempDirectory),
                            size: 0, kind: .userTempClone),
+            SystemLeftover(id: "agentWorkspaces",
+                           title: "Agent 任务工作区",
+                           detail: "OpenMausBot 等历史任务的工作产物（可达数 GB），删除后不可恢复；目录内的技能符号链接只解除链接，不影响共享技能库",
+                           path: NSHomeDirectory() + "/.openmausbot/task-workspaces",
+                           size: 0, kind: .agentData),
             SystemLeftover(id: "diagnostics",
                            title: "系统诊断日志",
                            detail: "系统自管的诊断数据，需要在「存储」里由系统回收",
@@ -89,6 +97,8 @@ enum SystemLeftovers {
             for name in children where name.hasSuffix(".code_sign_clone") {
                 try? fm.removeItem(atPath: item.path + "/" + name)
             }
+        case .agentData:
+            try FileManager.default.removeItem(atPath: item.path)
         case .adminStaging:
             try removeWithAdministrator(item.path)
         case .infoOnly:

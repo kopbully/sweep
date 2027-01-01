@@ -2,6 +2,14 @@
 .build/
 .cache/
 *.app/
+# Mole 独立后端由 Scripts/prepare_mole_backend.sh 生成（含编译产物，约 12 MB）
+Sources/Sweep/Resources/Mole/
+# 重复应用副本清理前的完整备份归档（tar.gz，可恢复，勿提交）
+.sweep-duplicates-backup-*/
+# 本机分发产物与临时验证文件
+dist/
+*.icns.bak
+verification/paywall-*.png
 
 # 依赖
 node_modules/

@@ -26,13 +26,14 @@ struct DiskEntry: Identifiable, Hashable {
 }
 
 enum DiskLens: String, CaseIterable, Identifiable {
-    case list, treemap, sunburst
+    case list, treemap, sunburst, overview
     var id: String { rawValue }
     var title: String {
         switch self {
         case .list: return "列表"
         case .treemap: return "矩形树图"
         case .sunburst: return "旭日图"
+        case .overview: return "全盘概览"
         }
     }
 }
@@ -156,20 +157,28 @@ final class AnalyzeEngine: ObservableObject {
 
 struct AnalyzeView: View {
     @ObservedObject var engine: AnalyzeEngine
-    @AppStorage("analyzeLens") private var lens: DiskLens = .list
+    @ObservedObject private var mole = MoleDiagnostics.shared
+    @StateObject private var overview = DiskOverviewEngine()
+    // 用新键让全盘概览成为默认视图；老键 analyzeLens 存的是 .list，改默认值对老用户无效。
+    @AppStorage("analyzeLensV2") private var lens: DiskLens = .overview
     @State private var pendingTrash: DiskEntry?
+    /// 左滑保留：只做视觉标记，帮助你核对时记住哪些已确认不动
+    @State private var keptEntries: Set<String> = []
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Space.s300) {
-                PageHeader("磁盘分析", subtitle: "逐层看清空间去向。列表适合核对细节，矩形树图适合一眼看出体积占比，旭日图适合沿着层级往里钻。") {
+                PageHeader("磁盘分析", subtitle: "逐层看清空间去向。全盘概览一次铺开整块盘的互不重叠分类；列表适合核对细节，矩形树图与旭日图适合逐层钻取。") {
                     SegmentedBar(items: DiskLens.allCases, title: { $0.title }, selection: $lens)
-                    SweepButton(.secondary, title: "重新统计", systemImage: "arrow.clockwise") { engine.scan() }
-                        .disabled(engine.scanning)
+                    SweepButton(.secondary, title: "重新统计", systemImage: "arrow.clockwise") {
+                        if lens == .overview { overview.scan() } else { engine.scan() }
+                    }
+                    .disabled(lens == .overview ? overview.scanning : engine.scanning)
                 }
 
-                toolbar
-                if engine.scanning { scanningPanel }
+                if lens != .overview { toolbar }
+                MoleInsightPanel(diag: mole, currentPath: engine.path)
+                if engine.scanning && lens != .overview { scanningPanel }
                 content
             }
             .padding(Space.s300)
@@ -178,15 +187,14 @@ struct AnalyzeView: View {
         .onAppear { if engine.entries.isEmpty && !engine.scanning { engine.scan() } }
         .alert(item: Binding(get: { pendingTrash }, set: { pendingTrash = $0 })) { entry in
             Alert(title: Text("移入废纸篓？"),
-                  message: Text("\(entry.name)（\(entry.size.bytesText)）"),
+                  message: Text("\(entry.name)（\(entry.footprint.bytesText)）"),
                   primaryButton: .destructive(Text("移入废纸篓")) {
                       let result = Remover.remove([entry.path], mode: .trash)
-                      if result.failed > 0, engine.trail.count > 1 {
-                          try? Remover.adminRemove(entry.path)
+                      if result.removed == 1 {
+                          OperationHistory.record(kind: .trash,
+                                                  summary: "移入废纸篓：\(shortPath(entry.path))",
+                                                  bytes: entry.footprint, count: 1)
                       }
-                      OperationHistory.record(kind: .trash,
-                                              summary: "移入废纸篓：\(shortPath(entry.path))",
-                                              bytes: entry.size, count: 1)
                       engine.scan()
                   },
                   secondaryButton: .cancel(Text("取消")))
@@ -250,7 +258,9 @@ struct AnalyzeView: View {
 
     @ViewBuilder
     private var content: some View {
-        if engine.entries.isEmpty && !engine.scanning {
+        if lens == .overview {
+            DiskOverviewView(engine: overview)
+        } else if engine.entries.isEmpty && !engine.scanning {
             Panel {
                 EmptyState(icon: "folder",
                            title: "这层是空的",
@@ -265,6 +275,7 @@ struct AnalyzeView: View {
             case .list: listPanel
             case .treemap: treemapPanel
             case .sunburst: sunburstPanel
+            case .overview: EmptyView()
             }
         }
     }
@@ -280,9 +291,16 @@ struct AnalyzeView: View {
                 .padding(.horizontal, Space.s100)
                 .padding(.vertical, Space.s75)
 
+                SwipeHintBar()
+                    .padding(.bottom, Space.s50)
                 ForEach(Array(engine.entries.enumerated()), id: \.element.id) { index, entry in
-                    entryRow(entry)
-                        .staggerIn(index)
+                    SwipeDecisionRow(
+                        onDelete: { pendingTrash = entry },
+                        onKeep: { keptEntries.insert(entry.id) }
+                    ) {
+                        entryRow(entry)
+                    }
+                    .staggerIn(index)
                     if index < engine.entries.count - 1 {
                         Rectangle().fill(Theme.border).frame(height: 1).padding(.leading, Space.s100)
                     }
@@ -374,6 +392,9 @@ struct AnalyzeView: View {
                 .font(Typo.f(Typo.sm))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
+            if keptEntries.contains(entry.id) {
+                Tag(text: "已保留", tone: .accent, icon: "hand.raised")
+            }
             Spacer()
             ProgressBar(value: ratio, height: 5)
                 .frame(width: 150)

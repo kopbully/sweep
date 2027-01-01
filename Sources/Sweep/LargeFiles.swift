@@ -111,6 +111,7 @@ final class LargeFilesEngine: ObservableObject {
     @Published var threshold: LargeSizeThreshold = .mb500
     @Published private(set) var items: [LargeFileItem] = []
     @Published private(set) var selected: Set<String> = []
+    @Published private(set) var kept: Set<String> = []
     @Published private(set) var scanning = false
     @Published private(set) var hasScanned = false
     @Published private(set) var filesVisited = 0
@@ -179,14 +180,43 @@ final class LargeFilesEngine: ObservableObject {
     }
 
     func toggle(_ id: String) {
-        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+        if selected.contains(id) {
+            selected.remove(id)
+        } else {
+            selected.insert(id)
+            kept.remove(id)
+        }
     }
 
     func selectAllVisible() {
-        selected = Set(filtered.map(\.id))
+        selected = Set(filtered.filter { !kept.contains($0.id) }.map(\.id))
     }
 
     func clearSelection() { selected = [] }
+
+    /// 左滑保留：取消勾选并打上保留标记，不会被批量删除带走。
+    func keep(_ item: LargeFileItem) {
+        selected.remove(item.id)
+        kept.insert(item.id)
+        message = "已保留「\(item.name)」，不会参与删除。"
+    }
+
+    /// 右滑删除：单项移入废纸篓（可恢复），并从结果列表移除。
+    func trashOne(_ item: LargeFileItem) {
+        guard !scanning else { return }
+        let result = Remover.remove([item.path], mode: .trash)
+        guard result.removed > 0 else {
+            message = "「\(item.name)」未能移入废纸篓：受保护或已被占用，已保留原位。"
+            return
+        }
+        items.removeAll { $0.id == item.id }
+        selected.remove(item.id)
+        kept.remove(item.id)
+        message = "已将「\(item.name)」移入废纸篓，可恢复。"
+        OperationHistory.record(kind: .largeFile,
+                                summary: "大文件清理：移入废纸篓 \(item.name)",
+                                bytes: item.size, count: 1)
+    }
 
     func trashSelected() {
         let targets = selectedItems
@@ -343,9 +373,16 @@ struct LargeFilesView: View {
                                : "换个关键词再试一次。").frame(height: 220)
             } else {
                 VStack(spacing: 0) {
+                    SwipeHintBar()
+                        .padding(.bottom, Space.s75)
                     ForEach(Array(engine.filtered.enumerated()), id: \.element.id) { index, item in
-                        row(item)
-                            .staggerIn(index)
+                        SwipeDecisionRow(
+                            onDelete: { engine.trashOne(item) },
+                            onKeep: { engine.keep(item) }
+                        ) {
+                            row(item)
+                        }
+                        .staggerIn(index)
                         if index < engine.filtered.count - 1 {
                             Rectangle().fill(Theme.border).frame(height: 1).padding(.leading, 28)
                         }
@@ -375,6 +412,9 @@ struct LargeFilesView: View {
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: Space.s100)
+            if engine.kept.contains(item.id) {
+                Tag(text: "已保留", tone: .accent, icon: "hand.raised")
+            }
             Tag(text: item.typeLabel)
             Text(item.modified.map(relativeDate) ?? "—")
                 .font(Typo.f(Typo.xs)).foregroundStyle(Theme.textSecondary)

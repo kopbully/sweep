@@ -30,7 +30,7 @@ final class DevLeftoverEngine: ObservableObject {
         ".turbo", ".venv", "venv", "__pycache__", ".gradle", "Pods",
         ".pytest_cache", ".mypy_cache", "target", ".dart_tool",
         ".svelte-kit", ".output", ".astro", "coverage", ".parcel-cache",
-        ".rush", ".terraform",
+        ".rush",
     ]
 
     // 标记「这是一个项目根」的文件（字面匹配）
@@ -59,7 +59,7 @@ final class DevLeftoverEngine: ObservableObject {
         case ".dart_tool": return "Dart / Flutter 工具缓存"
         case ".turbo", ".parcel-cache", ".rush": return "前端工具缓存"
         case "coverage": return "测试覆盖率报告"
-        case ".terraform": return "Terraform 状态与插件缓存"
+        case ".terraform": return "Terraform 工作目录（含状态文件，不自动清理）"
         default: return "构建缓存（可重建）"
         }
     }
@@ -125,8 +125,12 @@ final class DevLeftoverEngine: ObservableObject {
     }
     @Published var cacheItems: [AppObject] = []
     @Published var selectedCaches: Set<String> = []
+    /// 左滑保留：标记后不参与批量清理
+    @Published private(set) var keptCaches: Set<String> = []
     @Published var projects: [ProjectFolder] = []
     @Published var selectedProjects: Set<String> = []
+    /// 左滑保留：标记后不参与批量删除
+    @Published private(set) var keptProjects: Set<String> = []
     @Published var scanning = false
     /// 仅展示「超过 N 天未修改」的项目，作为「废弃」的启发式阈值
     @Published var minAgeDays: Int = 90
@@ -170,6 +174,67 @@ final class DevLeftoverEngine: ObservableObject {
     func toggleProject(_ id: String) {
         if selectedProjects.contains(id) { selectedProjects.remove(id) }
         else { selectedProjects.insert(id) }
+    }
+
+    // MARK: 滑动保留
+
+    /// 左滑保留：取消选中并标记「已保留」，不会被批量清理/删除带走。
+    func keepCache(_ id: String) {
+        selectedCaches.remove(id)
+        keptCaches.insert(id)
+        if let item = cacheItems.first(where: { $0.id == id }) {
+            lastMessage = "已保留「\((item.path as NSString).lastPathComponent)」，不会参与清理。"
+            lastMessageIsWarning = false
+        }
+    }
+
+    func keepProject(_ id: String) {
+        selectedProjects.remove(id)
+        keptProjects.insert(id)
+        if let item = projects.first(where: { $0.id == id }) {
+            lastMessage = "已保留项目「\(item.name)」，不会参与删除。"
+            lastMessageIsWarning = false
+        }
+    }
+
+    // MARK: 单项删除（右滑）
+
+    /// 右滑删除单个构建缓存：移入废纸篓（可恢复），本地即时移出列表，不触发全量重扫。
+    func removeOneCache(_ id: String) {
+        guard let item = cacheItems.first(where: { $0.id == id }) else { return }
+        let res = Remover.remove([item.path], mode: .trash)
+        if res.removed > 0 {
+            cacheItems.removeAll { $0.id == id }
+            selectedCaches.remove(id)
+            keptCaches.remove(id)
+            OperationHistory.record(kind: .uninstall,
+                                    summary: "清理开发项目构建缓存 1 项",
+                                    bytes: item.size, count: 1)
+            lastMessage = "已把「\((item.path as NSString).lastPathComponent)」移入废纸篓，约 \(item.size.bytesText)。"
+            lastMessageIsWarning = false
+        } else {
+            lastMessage = "「\((item.path as NSString).lastPathComponent)」未能移入废纸篓：受保护或已被占用。"
+            lastMessageIsWarning = true
+        }
+    }
+
+    /// 右滑删除单个废弃项目：调用方已弹窗确认；整体移入废纸篓，可恢复。
+    func removeOneProject(_ id: String) {
+        guard let item = projects.first(where: { $0.id == id }) else { return }
+        let res = Remover.remove([item.path], mode: .trash)
+        if res.removed > 0 {
+            projects.removeAll { $0.id == id }
+            selectedProjects.remove(id)
+            keptProjects.remove(id)
+            OperationHistory.record(kind: .uninstall,
+                                    summary: "删除废弃开发项目 1 个",
+                                    bytes: item.size, count: 1)
+            lastMessage = "已删除项目「\(item.name)」，约 \(item.size.bytesText)，可在废纸篓恢复。"
+            lastMessageIsWarning = false
+        } else {
+            lastMessage = "项目「\(item.name)」未能移入废纸篓：受保护或已被占用。"
+            lastMessageIsWarning = true
+        }
     }
 
     func addRoot(_ path: String) {
@@ -343,8 +408,11 @@ final class DevLeftoverEngine: ObservableObject {
 struct LeftoversView: View {
     @ObservedObject var engine: UninstallEngine
     @ObservedObject var devEngine: DevLeftoverEngine
+    @StateObject private var rake = RakeInsightEngine()
     @State private var confirmCacheClean = false
     @State private var confirmProjectDelete = false
+    /// 右滑删除单个废弃项目前的逐项确认
+    @State private var pendingSwipeProject: ProjectFolder?
     /// 「建议目录」：检测到的、还没加入扫描根的含项目目录
     @State private var suggestions: [(path: String, projects: Int)] = []
 
@@ -377,11 +445,14 @@ struct LeftoversView: View {
                     SweepButton(.secondary, title: "全部重扫", systemImage: "arrow.clockwise") {
                         engine.loadOrphans()
                         devEngine.scan()
+                        rake.scan()
                     }
-                    .disabled(engine.scanningOrphans || devEngine.scanning)
+                    .disabled(engine.scanningOrphans || devEngine.scanning || rake.scanning)
                 }
 
                 orphanSection
+                orphanExtensionSection
+                aiAssetsSection
                 devSection
             }
             .padding(Space.s300)
@@ -390,6 +461,7 @@ struct LeftoversView: View {
             if engine.orphanBundles.isEmpty && !engine.scanningOrphans { engine.loadOrphans() }
             if devEngine.cacheItems.isEmpty && devEngine.projects.isEmpty && !devEngine.scanning { devEngine.scan() }
             if suggestions.isEmpty { loadSuggestions() }
+            if rake.orphanExtensions.isEmpty && rake.aiAssets.isEmpty && !rake.scanning { rake.scan() }
         }
         .alert("清理构建缓存？", isPresented: $confirmCacheClean) {
             Button("清理所选", role: .destructive) { devEngine.removeSelectedCaches() }
@@ -408,6 +480,113 @@ struct LeftoversView: View {
             let names = selected.prefix(3).map(\.name).joined(separator: "、")
             let more = selected.count > 3 ? "等 \(selected.count) 个项目" : ""
             Text("将把 \(names)\(more)（合计 \(bytes.sizeText)）整体移入废纸篓，可恢复。删除会连同源代码一起走，请确认你不再需要这些项目。")
+        }
+        .alert(item: Binding(get: { pendingSwipeProject }, set: { pendingSwipeProject = $0 })) { project in
+            Alert(title: Text("删除项目「\(project.name)」？"),
+                  message: Text("将把 \(shortPath(project.path))（\(project.size.bytesText)）整体移入废纸篓，可恢复。删除会连同源代码一起走，请确认你不再需要它。"),
+                  primaryButton: .destructive(Text("移入废纸篓")) { devEngine.removeOneProject(project.id) },
+                  secondaryButton: .cancel(Text("取消")))
+        }
+    }
+
+    // MARK: 旧版编辑器扩展（参考 Rake 的孤儿扩展规则）
+
+    private var orphanExtensionSection: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: Space.s100) {
+                HStack(spacing: Space.s75) {
+                    Image(systemName: "puzzlepiece.extension")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.accent)
+                    Text("旧版编辑器扩展")
+                        .font(Typo.f(Typo.base, .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    if rake.scanning {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("\(rake.orphanExtensions.count) 个 · \(rake.orphanExtensions.reduce(0) { $0 + $1.size }.sizeText)")
+                            .font(Typo.f(Typo.xs))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                Text("extensions.json 已不再引用、但版本号目录还留在磁盘上的旧扩展；手工安装的野生扩展不会列出。清理走废纸篓，可恢复。")
+                    .font(Typo.f(Typo.xs))
+                    .foregroundStyle(Theme.textMuted)
+
+                ForEach(rake.orphanExtensions) { item in
+                    HStack(spacing: Space.s100) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.name)
+                                .font(Typo.f(Typo.xs, .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1).truncationMode(.middle)
+                            Text("\(item.editor) · \(shortPath(item.path))")
+                                .font(Typo.mono(Typo.xs))
+                                .foregroundStyle(Theme.textMuted)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer(minLength: Space.s100)
+                        Text(item.size.sizeText)
+                            .font(Typo.mono(Typo.xs))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: 72, alignment: .trailing)
+                        SweepButton(.quiet, title: "显示") {
+                            NSWorkspace.shared.selectFile(item.path, inFileViewerRootedAtPath: "")
+                        }
+                        SweepButton(.quiet, title: "废纸篓") { _ = rake.trash(extension: item) }
+                            .foregroundStyle(Theme.accentDanger)
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+        }
+    }
+
+    // MARK: AI 资产（参考 Rake 的 manual 档：只识别，不提供删除）
+
+    private var aiAssetsSection: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: Space.s100) {
+                HStack(spacing: Space.s75) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.accent)
+                    Text("AI 资产（只统计，不清理）")
+                        .font(Typo.f(Typo.base, .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Text("\(rake.aiAssets.count) 项 · \(rake.aiAssets.reduce(0) { $0 + $1.size }.sizeText)")
+                        .font(Typo.f(Typo.xs))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Text("虚拟机镜像、agent 运行时与本地模型只认出来、量大小，不提供删除入口。要清理请到「清理」页按类别显式勾选。")
+                    .font(Typo.f(Typo.xs))
+                    .foregroundStyle(Theme.textMuted)
+
+                ForEach(rake.aiAssets) { asset in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: Space.s75) {
+                            Text(asset.name)
+                                .font(Typo.f(Typo.xs, .medium))
+                                .foregroundStyle(Theme.textPrimary)
+                            Tag(text: asset.group, tone: .neutral)
+                            Spacer()
+                            Text(asset.size.sizeText)
+                                .font(Typo.mono(Typo.xs))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        Text(shortPath(asset.path))
+                            .font(Typo.mono(Typo.xs))
+                            .foregroundStyle(Theme.textMuted)
+                            .lineLimit(1).truncationMode(.middle)
+                        Text(asset.why)
+                            .font(Typo.f(Typo.xs))
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                    .padding(.vertical, Space.s50)
+                }
+            }
         }
     }
 
@@ -646,6 +825,7 @@ struct LeftoversView: View {
 
     private var devCacheSection: some View {
         VStack(alignment: .leading, spacing: Space.s75) {
+            SwipeHintBar()
             HStack(spacing: Space.s75) {
                 Text("构建缓存（可重建，删了会重新下载 / 编译）")
                     .font(Typo.f(Typo.xs, .medium))
@@ -664,36 +844,44 @@ struct LeftoversView: View {
                     .foregroundStyle(Theme.textMuted)
             } else {
                 ForEach(devEngine.cacheItems.prefix(200)) { item in
-                    HStack(spacing: Space.s100) {
-                        Button { devEngine.toggleCache(item.id) } label: {
-                            Image(systemName: devEngine.selectedCaches.contains(item.id) ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 13))
-                                .foregroundStyle(devEngine.selectedCaches.contains(item.id) ? Theme.accent : Theme.textMuted)
-                        }
-                        .buttonStyle(.plain)
-                        Image(systemName: "doc")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Theme.textMuted)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(shortPath(item.path))
-                                .font(Typo.mono(Typo.xs))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text(DevLeftoverEngine.zhLabel(for: (item.path as NSString).lastPathComponent))
-                                .font(Typo.f(Typo.xs))
+                    SwipeDecisionRow(
+                        onDelete: { devEngine.removeOneCache(item.id) },
+                        onKeep: { devEngine.keepCache(item.id) }
+                    ) {
+                        HStack(spacing: Space.s100) {
+                            Button { devEngine.toggleCache(item.id) } label: {
+                                Image(systemName: devEngine.selectedCaches.contains(item.id) ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(devEngine.selectedCaches.contains(item.id) ? Theme.accent : Theme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                            Image(systemName: "doc")
+                                .font(.system(size: 10))
                                 .foregroundStyle(Theme.textMuted)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(shortPath(item.path))
+                                    .font(Typo.mono(Typo.xs))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(DevLeftoverEngine.zhLabel(for: (item.path as NSString).lastPathComponent))
+                                    .font(Typo.f(Typo.xs))
+                                    .foregroundStyle(Theme.textMuted)
+                            }
+                            Spacer(minLength: Space.s100)
+                            if devEngine.keptCaches.contains(item.id) {
+                                Tag(text: "已保留", tone: .accent, icon: "hand.raised")
+                            }
+                            Text(item.size.bytesText)
+                                .font(Typo.mono(Typo.xs))
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(width: 72, alignment: .trailing)
+                            SweepButton(.quiet, title: "显示") {
+                                NSWorkspace.shared.selectFile(item.path, inFileViewerRootedAtPath: "")
+                            }
                         }
-                        Spacer(minLength: Space.s100)
-                        Text(item.size.bytesText)
-                            .font(Typo.mono(Typo.xs))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 72, alignment: .trailing)
-                        SweepButton(.quiet, title: "显示") {
-                            NSWorkspace.shared.selectFile(item.path, inFileViewerRootedAtPath: "")
-                        }
+                        .padding(.vertical, 1)
                     }
-                    .padding(.vertical, 1)
                 }
                 if !devEngine.selectedCaches.isEmpty {
                     SweepButton(.danger, title: "清理所选缓存", systemImage: "trash") {
@@ -731,43 +919,49 @@ struct LeftoversView: View {
                     .foregroundStyle(Theme.textMuted)
             } else {
                 ForEach(list) { project in
-                    HStack(spacing: Space.s100) {
-                        Button { devEngine.toggleProject(project.id) } label: {
-                            Image(systemName: devEngine.selectedProjects.contains(project.id) ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 13))
-                                .foregroundStyle(devEngine.selectedProjects.contains(project.id) ? Theme.accent : Theme.textMuted)
-                        }
-                        .buttonStyle(.plain)
-                        Image(systemName: "folder")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textMuted)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: Space.s50) {
-                                Text(project.name)
-                                    .font(Typo.f(Typo.sm, .medium))
-                                    .foregroundStyle(Theme.textPrimary)
-                                if project.hasCache { Tag(text: "含缓存") }
+                    SwipeDecisionRow(
+                        onDelete: { pendingSwipeProject = project },
+                        onKeep: { devEngine.keepProject(project.id) }
+                    ) {
+                        HStack(spacing: Space.s100) {
+                            Button { devEngine.toggleProject(project.id) } label: {
+                                Image(systemName: devEngine.selectedProjects.contains(project.id) ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(devEngine.selectedProjects.contains(project.id) ? Theme.accent : Theme.textMuted)
                             }
-                            Text(shortPath(project.path))
-                                .font(Typo.mono(Typo.xs))
+                            .buttonStyle(.plain)
+                            Image(systemName: "folder")
+                                .font(.system(size: 11))
                                 .foregroundStyle(Theme.textMuted)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: Space.s50) {
+                                    Text(project.name)
+                                        .font(Typo.f(Typo.sm, .medium))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    if project.hasCache { Tag(text: "含缓存") }
+                                    if devEngine.keptProjects.contains(project.id) { Tag(text: "已保留", tone: .accent, icon: "hand.raised") }
+                                }
+                                Text(shortPath(project.path))
+                                    .font(Typo.mono(Typo.xs))
+                                    .foregroundStyle(Theme.textMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: Space.s100)
+                            Text(project.lastModified == .distantPast ? "—" : relativeDate(project.lastModified))
+                                .font(Typo.f(Typo.xs))
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(width: 84, alignment: .trailing)
+                            Text(project.size.bytesText)
+                                .font(Typo.mono(Typo.xs))
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(width: 72, alignment: .trailing)
+                            SweepButton(.quiet, title: "显示") {
+                                NSWorkspace.shared.selectFile(project.path, inFileViewerRootedAtPath: "")
+                            }
                         }
-                        Spacer(minLength: Space.s100)
-                        Text(project.lastModified == .distantPast ? "—" : relativeDate(project.lastModified))
-                            .font(Typo.f(Typo.xs))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 84, alignment: .trailing)
-                        Text(project.size.bytesText)
-                            .font(Typo.mono(Typo.xs))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 72, alignment: .trailing)
-                        SweepButton(.quiet, title: "显示") {
-                            NSWorkspace.shared.selectFile(project.path, inFileViewerRootedAtPath: "")
-                        }
+                        .padding(.vertical, Space.s50)
                     }
-                    .padding(.vertical, Space.s50)
                 }
                 if !devEngine.selectedProjects.isEmpty {
                     SweepButton(.danger, title: "删除所选项目", systemImage: "trash") {

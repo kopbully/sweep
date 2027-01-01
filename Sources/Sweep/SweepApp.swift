@@ -36,6 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DevLeftoverEngine.runProbe()
             exit(0)
         }
+        if ProcessInfo.processInfo.environment["SWEEP_AGENT_PROBE"] != nil {
+            AgentProjectEngine.runProbe()
+            exit(0)
+        }
         // 每个进程都会创建自己的桌面黑洞面板，第二个实例只会让桌面上多出一个
         // 重复的悬浮窗。这里只保留最先启动的进程，其余实例唤起已有窗口后退出。
         if ProcessInfo.processInfo.environment["SWEEP_ALLOW_MULTI_INSTANCE"] == "1" { return }
@@ -73,6 +77,8 @@ struct ShellView: View {
     @StateObject private var cleanEngine = CleanEngine()
     @StateObject private var uninstallEngine = UninstallEngine()
     @StateObject private var devLeftoverEngine = DevLeftoverEngine()
+    @StateObject private var agentProjectEngine = AgentProjectEngine()
+    @StateObject private var systemSampler = SystemSampler()
     @ObservedObject private var blackHole = BlackHoleController.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -81,7 +87,7 @@ struct ShellView: View {
         let requested = ProcessInfo.processInfo.environment["SWEEP_START_MODULE"]
             ?? UserDefaults.standard.string(forKey: "startModule")
             ?? ""
-        _selected = State(initialValue: Module(rawValue: requested) ?? .status)
+        _selected = State(initialValue: Module(rawValue: requested) ?? .dashboard)
     }
 
     var body: some View {
@@ -123,7 +129,7 @@ struct ShellView: View {
                                 .font(Typo.f(Typo.xs, .medium))
                                 .foregroundStyle(Theme.textMuted)
                                 .padding(.horizontal, Space.s200)
-                                .padding(.bottom, Space.s50)
+                                .padding(.bottom, 2)
                             ForEach(group.modules) { module in
                                 SidebarRow(module: module, selected: selected == module) {
                                     withAnimation(reduceMotion ? nil : Motion.quick) { selected = module }
@@ -132,7 +138,7 @@ struct ShellView: View {
                         }
                     }
                 }
-                .padding(.vertical, Space.s100)
+                .padding(.vertical, Space.s50)
             }
             Spacer(minLength: Space.s100)
             footer
@@ -209,7 +215,7 @@ struct ShellView: View {
                 .foregroundStyle(Theme.textMuted)
             Text(selected.title).fontWeight(.semibold)
             Spacer()
-            Label("本机运行", systemImage: "internaldrive")
+            Label("本机运行 · 全功能开放", systemImage: "internaldrive")
                 .font(Typo.f(Typo.xs))
                 .foregroundStyle(Theme.textSecondary)
         }
@@ -221,14 +227,19 @@ struct ShellView: View {
     }
 
     // MARK: 内容
+    // MARK: 内容
 
     @ViewBuilder
     private var detail: some View {
         switch selected {
+        case .dashboard: DashboardView(clean: cleanEngine, system: systemSampler) { module in
+            withAnimation(reduceMotion ? nil : Motion.quick) { selected = module }
+        }
         case .clean: CleanView(engine: cleanEngine)
         case .largeFiles: LargeFilesView()
         case .duplicates: DuplicatesView()
         case .analyze: AnalyzeView(engine: analyzeEngine)
+        case .agentProjects: AgentProjectsView(engine: agentProjectEngine)
         case .status: StatusView()
         case .optimize: OptimizeView()
         case .startup: StartupView()
@@ -247,10 +258,24 @@ private struct SidebarRow: View {
     let action: () -> Void
 
     @State private var hovering = false
+    // 逆向融合落地的模块首次显示「新」角标，点进去后持久化消除
+    @AppStorage("fusionBadge.analyze") private var analyzeSeen = false
+    @AppStorage("fusionBadge.leftovers") private var leftoversSeen = false
+    @AppStorage("fusionBadge.agentProjects") private var agentProjectsSeen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var showsBadge: Bool {
+        (module == .analyze && !analyzeSeen) || (module == .leftovers && !leftoversSeen)
+            || (module == .agentProjects && !agentProjectsSeen)
+    }
+
     var body: some View {
-        Button(action: action) {
+        Button {
+            action()
+            if module == .analyze { analyzeSeen = true }
+            if module == .leftovers { leftoversSeen = true }
+            if module == .agentProjects { agentProjectsSeen = true }
+        } label: {
             HStack(spacing: Space.s100) {
                 Image(systemName: module.glyph)
                     .font(.system(size: 14, weight: .medium))
@@ -261,9 +286,17 @@ private struct SidebarRow: View {
                     .font(Typo.f(Typo.sm, selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Color.white : Theme.textPrimary)
                 Spacer()
+                if showsBadge {
+                    Text("新")
+                        .font(Typo.f(Typo.xs, .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Theme.accent))
+                }
             }
             .padding(.horizontal, Space.s100)
-            .frame(height: 32)
+            .frame(height: 29)
             .background(
                 ZStack {
                     RoundedRectangle(cornerRadius: Radius.md, style: .continuous)

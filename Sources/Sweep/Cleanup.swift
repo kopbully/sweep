@@ -168,6 +168,18 @@ struct CleanupReport: Sendable {
 }
 
 enum CleanCatalog {
+    /// Chromium/Electron 应用缓存目录名（与 PathSafety.cacheLeafNames 同源，用于生成通配路径）。
+    private static let appCacheLeafNames = ["Cache", "Code Cache", "GPUCache", "CachedData",
+                                            "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache",
+                                            "GrShaderCache", "ShaderCache", "blob_storage", "CacheStorage"]
+
+    /// ~/Library/Application Support 下一层的缓存叶子（Electron 应用顶层缓存）。
+    /// 只列一层：二级 `*/*/Cache` 会让目标数爆炸，把 resolve 的去重过滤推到 O(n²) 卡死，
+    /// 且绝大多数 Electron 应用的顶层 Cache/GPUCache 已覆盖主要可再生占用。
+    private static let appSupportCachePatterns: [String] = appCacheLeafNames.map { name in
+        "~/Library/Application Support/*/\(name)"
+    }
+
     static let categories: [CleanCategory] = [
         CleanCategory(id: "chrome", title: "Chrome 缓存", subtitle: "关闭 Chrome 后可重新生成",
                       paths: ["~/Library/Caches/Google/Chrome"], icon: "globe", safe: true,
@@ -234,6 +246,56 @@ enum CleanCatalog {
                       paths: ["~/Library/Developer/Xcode/DocumentationCache", "~/Library/Developer/Xcode/DocumentationIndex",
                               "~/Library/Developer/Xcode/iOS Device Logs", "~/Library/Developer/Xcode/watchOS Device Logs"],
                       icon: "hammer", safe: true, appBundleIDs: ["com.apple.dt.Xcode"]),
+        // 以下类别来自实战排查沉淀：单机曾一次回收 ~25GB。
+        CleanCategory(id: "huggingface", title: "HuggingFace 模型缓存", subtitle: "AI 模型下载缓存，需要时会自动重新下载",
+                      paths: ["~/.cache/huggingface"], icon: "cpu", safe: true),
+        CleanCategory(id: "aiModelCaches", title: "其他 AI 模型缓存", subtitle: "torch / whisper / clip 模型缓存，可重新下载",
+                      paths: ["~/.cache/torch", "~/.cache/whisper", "~/.cache/clip"], icon: "cpu", safe: true),
+        CleanCategory(id: "codexRuntimes", title: "Codex 运行时缓存", subtitle: "下载的运行时组件，可重新生成",
+                      paths: ["~/.cache/codex-runtimes"], icon: "terminal", safe: true),
+        CleanCategory(id: "agentLogs", title: "Agent 日志与追踪", subtitle: "WorkBuddy 等工具的日志与 trace，可安全删除",
+                      paths: ["~/.workbuddy/logs", "~/.workbuddy/traces"], icon: "terminal", safe: true),
+        CleanCategory(id: "agentSessions", title: "Agent 会话历史", subtitle: "Codex 会话记录与线程数据库，删除后历史不可恢复",
+                      paths: ["~/.codex/sessions", "~/.codex/thread_history_1.sqlite"], icon: "terminal",
+                      safe: false, recommended: false,
+                      reviewReason: "删除会丢失 Codex 历史会话记录，确认不再需要后再勾选"),
+        // 以下四组来自 XicoClean 1.8.1 逆向取证的三层分类思路：
+        // 可再生缓存默认勾选；聊天/模型/工作树归入「由你决定」，默认不勾选且需逐项确认。
+        CleanCategory(id: "aiTelemetry", title: "AI 工具遥测缓存", subtitle: "Claude Code 等工具的可再生遥测数据",
+                      paths: ["~/.claude/telemetry"], icon: "cpu", safe: true),
+        CleanCategory(id: "claudeProjects", title: "Claude Code 项目会话", subtitle: "由你决定：项目对话记录，删除后不可恢复",
+                      paths: ["~/.claude/projects"], icon: "terminal", safe: false, recommended: false,
+                      reviewReason: "这是 Claude Code 的项目会话记录，删除后不可恢复；确认不再需要后再勾选", explicitOnly: true),
+        CleanCategory(id: "codexWorktrees", title: "Codex 工作树与产物", subtitle: "由你决定：worktree 与生成图片，可能含未提交改动",
+                      paths: ["~/.codex/artifacts", "~/.codex/generated_images", "~/.codex/worktrees"], icon: "terminal",
+                      safe: false, recommended: false,
+                      reviewReason: "工作树可能含未提交的改动，生成图片不可再生；确认后再勾选", explicitOnly: true),
+        CleanCategory(id: "localModelStores", title: "本地模型仓库", subtitle: "由你决定：LM Studio / Ollama 模型，删除后需重新下载",
+                      paths: ["~/.lmstudio/models", "~/.ollama/models"], icon: "cpu",
+                      safe: false, recommended: false,
+                      reviewReason: "这些是已下载的本地大模型，重新下载需要大量流量；确认不再使用后勾选", explicitOnly: true),
+        // 说明：~/.openmausbot/task-workspaces 这类含符号链接的 agent 工作区
+        // 不走永久删除引擎（walker 遇符号链接会拒删整树），改由「清理」页的
+        // 残留清单（SystemLeftovers）逐项移除。
+        CleanCategory(id: "dockerVM", title: "Docker 虚拟磁盘", subtitle: "Docker Desktop 的 VM 磁盘（稀疏文件），清空后镜像需重新拉取",
+                      paths: ["~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"], icon: "shippingbox",
+                      safe: false, appBundleIDs: ["com.docker.docker"], recommended: false,
+                      reviewReason: "删除会清空全部 Docker 镜像、容器与卷数据，请退出 Docker 并确认后再勾选"),
+        // 应用级缓存：让清理不再停留在「几个浏览器 + 开发工具」，而是覆盖所有沙盒与 Electron 应用。
+        CleanCategory(id: "containerCaches", title: "沙盒应用缓存", subtitle: "微信/飞书/企微等容器应用的可再生缓存与临时文件",
+                      paths: ["~/Library/Containers/*/Data/Library/Caches", "~/Library/Containers/*/Data/tmp"],
+                      icon: "shippingbox", safe: true),
+        CleanCategory(id: "appSupportCaches", title: "应用缓存（支持目录）", subtitle: "Electron/Chromium 应用的可再生缓存，逐项显示大小",
+                      paths: appSupportCachePatterns, icon: "shippingbox", safe: true),
+        CleanCategory(id: "runtimeEngines", title: "语音/模型运行引擎", subtitle: "由你决定：VoiceStudio、豆包等运行时，删除后下次使用重新下载",
+                      paths: ["~/Library/Application Support/VoiceStudio/runtime",
+                              "~/Library/Application Support/Doubao/sandbox_runtime",
+                              "~/Library/Application Support/Doubao/sdk_storage"],
+                      icon: "cpu", safe: false, recommended: false,
+                      reviewReason: "这些是语音/模型运行引擎，删除后相关功能首次使用会重新下载；确认不再使用后再勾选", explicitOnly: true),
+        CleanCategory(id: "rustupToolchains", title: "Rust 工具链", subtitle: "由你决定：rustup 安装的工具链，删除后需重新安装",
+                      paths: ["~/.rustup"], icon: "terminal", safe: false, recommended: false,
+                      reviewReason: "删除会移除已安装的 Rust 工具链，重新安装需重新下载；确认不再使用后再勾选", explicitOnly: true),
     ]
 
     static func scanTargets(categories: [CleanCategory] = categories) -> [(path: String, category: String)] {
@@ -356,15 +418,52 @@ fileprivate enum CleanupPathRules {
             return CleanupIssue(path: path, message: "路径超出本地用户缓存范围", code: .invalidPath)
         }
         let relative = String(path.dropFirst(home.count + 1))
+        // 允许通配扫描进入「应用支持」与「容器」两层（listing 仅在展开 * 时成立）。
+        // 深度限制：应用支持目录最多列到 <app> 这一层，容器只列到顶层，防止通配越钻越深。
+        if listing {
+            let segCount = relative.split(separator: "/").count
+            if relative == "Library/Containers"
+                || relative == "Library/Application Support"
+                || (relative.hasPrefix("Library/Application Support/") && segCount == 3) {
+                return nil
+            }
+        }
         let roots = ["Library/Caches", "Library/Developer/Xcode/DerivedData",
                      "Library/Developer/CoreSimulator/Caches", ".npm/_cacache", ".cache/uv", ".cache/pip",
-                     ".gradle/caches", "Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari"]
+                     ".gradle/caches", "Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari",
+                     // 实战排查沉淀的边界：AI 模型缓存、agent 数据、Docker VM 磁盘
+                     ".cache/huggingface", ".cache/torch", ".cache/whisper", ".cache/clip",
+                     ".cache/codex-runtimes",
+                     ".codex/sessions", ".codex/thread_history_1.sqlite",
+                     ".workbuddy/logs", ".workbuddy/traces",
+                     // XicoClean 逆向取证：AI 工具的可再生缓存/"由你决定"数据边界
+                     ".claude/telemetry", ".claude/projects",
+                     ".codex/artifacts", ".codex/generated_images", ".codex/worktrees",
+                     ".lmstudio/models", ".ollama/models",
+                     "Library/Containers/com.docker.docker/Data/vms/0/data",
+                     // 语音/模型运行引擎与工具链（需用户显式勾选）
+                     "Library/Application Support/VoiceStudio/runtime",
+                     "Library/Application Support/Doubao/sandbox_runtime",
+                     "Library/Application Support/Doubao/sdk_storage",
+                     ".rustup"]
         guard roots.contains(where: { root in
             relative.hasPrefix(root + "/") || (relative == root && (listing || root != "Library/Caches"))
-        }) else {
+        }) || PathSafety.isAppCache(path) else {
             return CleanupIssue(path: path, message: "路径未通过明确缓存边界校验", code: .invalidPath)
         }
         let components = relative.split(separator: "/").map { $0.lowercased() }
+        // 专门的「AI 模型缓存」类别会精确命中这些根目录；保护名单只用于拦截
+        // 通配类别（如 appCaches 扫 ~/Library/Caches/*）误伤模型与依赖目录。
+        let deliberateModelRoots = [".cache/huggingface", ".cache/torch", ".cache/whisper",
+                                    ".cache/clip", ".cache/codex-runtimes",
+                                    // 专门的 AI 工具类别精确命中这些根；需放在 protectedNames 之前放行，
+                                    // 否则 ollama/lmstudio/models 会被通用规则误伤。
+                                    ".claude/telemetry", ".claude/projects",
+                                    ".codex/artifacts", ".codex/generated_images", ".codex/worktrees",
+                                    ".lmstudio/models", ".ollama/models"]
+        if deliberateModelRoots.contains(where: { relative == $0 || relative.hasPrefix($0 + "/") }) {
+            return nil
+        }
         let protectedNames = Set(["com.sweep.macos", "com.apple.bird", "com.apple.cloudd", "com.apple.clouddocs",
                                   "com.apple.nsurlsessiond",
                                   "node_modules", ".venv", "venv", "huggingface", "torch", "ollama", "lmstudio", "models"])
@@ -948,6 +1047,10 @@ enum CleanupScanner {
                     var withinCandidate = Set<CleanupFileIdentity>()
                     let sizes = measurement.deduplicated(excluding: &withinCandidate)
                     let selectable = measurement.complete && active == nil
+                    // 空目录不展示：应用级缓存通配会命中大量系统容器/扩展的空 Cache 目录，
+                    // 全部列出会淹没清单。0 字节且 0 文件、且干净可选、且无告警的项对腾空间无贡献。
+                    // 保留被符号链接/运行中/告警拦下的项，让用户仍能看到「为什么不能清」。
+                    if sizes.logical <= 0 && sizes.files == 0 && selectable && measurement.issues.isEmpty { continue }
                     var reasons = measurement.issues.first.map { [$0.message] } ?? []
                     if let active { reasons.append(active.message) }
                     if let review = target.category.reviewReason { reasons.append(review) }

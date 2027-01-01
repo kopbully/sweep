@@ -10,23 +10,18 @@ struct BlackHoleTrashResult: Sendable {
 
 enum BlackHoleTrash {
     static func canonicalURL(_ url: URL) -> URL {
-        let normalized = url.standardizedFileURL
-        // Resolve parent aliases, but move a final symlink itself rather than its target.
-        return normalized.deletingLastPathComponent().resolvingSymlinksInPath()
-            .appendingPathComponent(normalized.lastPathComponent)
+        PathSafety.canonicalURLPreservingFinalSymlink(url)
     }
 
     static func validationError(for url: URL) -> String? {
         guard url.isFileURL else { return "请拖入本机文件或文件夹" }
         let path = canonicalURL(url).path
         let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
-        let exactProtected = PathSafety.protected.map { ($0 as NSString).standardizingPath }
-        if path == home || exactProtected.contains(path) { return "此目录受保护，请选择其中的具体文件" }
-        for root in [home + "/.ssh", home + "/.gnupg", home + "/.Trash"] {
-            if path == root || path.hasPrefix(root + "/") { return "此位置受保护" }
+        if path == home || PathSafety.protected.contains(where: { path == ($0 as NSString).standardizingPath }) {
+            return "此目录受保护，请选择其中的具体文件"
         }
-        let allowedRoots = [home, "/Applications", "/Volumes"]
-        guard allowedRoots.contains(where: { path.hasPrefix($0 + "/") }) else {
+        if PathSafety.isTrashProtected(path) { return "此位置受保护" }
+        guard PathSafety.canTrash(path, extraAllow: ["/Applications", "/Volumes"]) else {
             return "此系统位置不接受拖放回收" }
         let app = Bundle.main.bundleURL.path
         if app.hasSuffix(".app"), path == app || path.hasPrefix(app + "/") || app.hasPrefix(path + "/") {
@@ -56,11 +51,11 @@ enum BlackHoleTrash {
             if let error = validationError(for: url) {
                 return BlackHoleTrashResult(id: url.path, ok: false, error: error, destination: nil)
             }
-            var destination: NSURL?
             do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: &destination)
+                let destination = try Remover.trashItem(at: url,
+                                                        extraAllow: ["/Applications", "/Volumes"])
                 return BlackHoleTrashResult(id: url.path, ok: true, error: nil,
-                                            destination: destination as URL?)
+                                            destination: destination)
             } catch {
                 return BlackHoleTrashResult(id: url.path, ok: false,
                                             error: error.localizedDescription, destination: nil)

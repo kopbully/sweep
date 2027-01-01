@@ -72,6 +72,8 @@ final class SystemSampler: ObservableObject {
         if let rate = snapshot.netInBps { next.netInHistory = push(next.netInHistory, Double(rate)) }
         if let rate = snapshot.netOutBps { next.netOutHistory = push(next.netOutHistory, Double(rate)) }
         reading = next
+        // 持久化到 Sweep 自己的日志目录：秒级近 1 小时 + 分钟级近 7 天
+        MonitorHistoryStore.shared.record(snapshot)
     }
 
     private func push(_ arr: [Double], _ v: Double) -> [Double] {
@@ -317,7 +319,12 @@ enum ProcList {
 
 struct StatusView: View {
     @StateObject private var sampler = SystemSampler()
+    @ObservedObject private var mole = MoleDiagnostics.shared
     @Environment(\.scenePhase) private var scenePhase
+    @State private var historyRange: MonitorRange = .m5
+    @State private var historyMetric: MonitorMetric = .cpu
+    @State private var historySeries = MonitorSeries()
+    @State private var lastHistoryLoad = Date.distantPast
 
     var body: some View {
         ScrollView {
@@ -348,15 +355,53 @@ struct StatusView: View {
                     }
                 }
 
+                historyPanel
                 processCard
+                MoleHardwareCard(diag: mole)
             }
             .padding(Space.s300)
         }
         .onAppear { if scenePhase != .background { sampler.start() } }
         .onDisappear { sampler.stop() }
+        .task { await mole.loadStatus() }
+        .task(id: historyKey) { loadHistory() }
         .task(id: scenePhase) {
             guard !Task.isCancelled else { return }
             if scenePhase == .background { sampler.stop() } else { sampler.start() }
+        }
+        .onChange(of: sampler.snapshot.timestamp) { _ in
+            // 趋势图不需要每秒重绘；距离上次加载超过 10 秒才刷新
+            guard Date().timeIntervalSince(lastHistoryLoad) >= 10 else { return }
+            loadHistory()
+        }
+    }
+
+    private var historyKey: String { "\(historyRange.rawValue)-\(historyMetric.rawValue)" }
+
+    private func loadHistory() {
+        historySeries = MonitorHistoryStore.shared.load(range: historyRange, metric: historyMetric)
+        lastHistoryLoad = Date()
+    }
+
+    private var historyPanel: some View {
+        Card {
+            VStack(alignment: .leading, spacing: Space.s100) {
+                HStack {
+                    Text("历史趋势").font(Typo.f(Typo.base, .semibold)).foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Tag(text: "本地保存 7 天", tone: .neutral, icon: "clock.arrow.circlepath")
+                }
+                Picker("指标", selection: $historyMetric) {
+                    ForEach(MonitorMetric.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Picker("范围", selection: $historyRange) {
+                    ForEach(MonitorRange.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                MonitorHistoryChart(series: historySeries, metric: historyMetric,
+                                    color: Theme.accent, range: historyRange)
+            }
         }
     }
 

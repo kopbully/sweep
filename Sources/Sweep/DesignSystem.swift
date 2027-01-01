@@ -7,30 +7,32 @@ import AppKit
 // 玻璃材质由 AppKit 合成，列表与卡片保持实色以保证文字对比度。
 
 enum Theme {
-    static let bg = Color.adaptive(light: "#F4F7FC", dark: "#1C1C20")
-    static let surface = Color.adaptive(light: "#FFFFFF", dark: "#29292E")
-    static let surfaceRaised = Color.adaptive(light: "#EDF1F7", dark: "#34343A")
-    static let surfaceHover = Color.adaptive(light: "#E3EAF4", dark: "#414148")
-    static let border = Color.adaptive(light: "#DCE3ED", dark: "#42424A")
-    static let chrome = Color.adaptive(light: "#EAF1FB", dark: "#24242B")
-    static let chromeTint = Color.adaptive(light: "#F5F9FF", dark: "#1C1C24").opacity(0.34)
-    static let shadow = Color.adaptive(light: "#233653", dark: "#000000").opacity(0.07)
+    // 视觉重做：中性底色更暖、层次更清晰；蓝作为交互主色保持克制。
+    static let bg = Color.adaptive(light: "#F6F7FA", dark: "#191A1E")
+    static let surface = Color.adaptive(light: "#FFFFFF", dark: "#24252A")
+    static let surfaceRaised = Color.adaptive(light: "#EEF1F6", dark: "#2F3036")
+    static let surfaceHover = Color.adaptive(light: "#E4E9F1", dark: "#3A3B42")
+    static let border = Color.adaptive(light: "#DEE3EC", dark: "#3C3D45")
+    static let chrome = Color.adaptive(light: "#EDF1F7", dark: "#212228")
+    static let chromeTint = Color.adaptive(light: "#F7F9FD", dark: "#1A1B21").opacity(0.34)
+    static let shadow = Color.adaptive(light: "#1D2A44", dark: "#000000").opacity(0.09)
 
     // 文字
-    static let textPrimary = Color.adaptive(light: "#202C3F", dark: "#F0F0F4")
-    static let textSecondary = Color.adaptive(light: "#5D6A7E", dark: "#B9B9C5")
-    static let textMuted = Color.adaptive(light: "#667085", dark: "#9393A3")
+    static let textPrimary = Color.adaptive(light: "#1B2436", dark: "#F4F4F7")
+    static let textSecondary = Color.adaptive(light: "#566074", dark: "#BFC0CB")
+    static let textMuted = Color.adaptive(light: "#818A9B", dark: "#92939F")
 
-    static let accent = Color.adaptive(light: "#246CDF", dark: "#78AAFF")
-    static let actionFill = Color(hex: "#2869DB")
-    static let selection = Color(hex: "#3070DF")
+    static let accent = Color.adaptive(light: "#2F6BE0", dark: "#8FB6FF")
+    static let actionFill = Color(hex: "#2F68DC")
+    static let selection = Color(hex: "#3569D8")
     static let accentSoft = accent.opacity(0.10)
-    static let success = Color.adaptive(light: "#208458", dark: "#57C995")
-    static let accentWarn = Color.adaptive(light: "#A26612", dark: "#F0B65D")
+    static let success = Color.adaptive(light: "#1E8B60", dark: "#5FD0A0")
+    static let accentWarn = Color.adaptive(light: "#A8680F", dark: "#F3BE67")
     static let accentWarnSoft = accentWarn.opacity(0.12)
-    static let accentDanger = Color.adaptive(light: "#CC3945", dark: "#FF7B86")
+    static let accentDanger = Color.adaptive(light: "#CB3B47", dark: "#FF8090")
     static let accentDangerSoft = accentDanger.opacity(0.10)
 
+    // 兼容既有调用点
     // 兼容既有调用点
     static let card = surface
     static let cardBorder = border

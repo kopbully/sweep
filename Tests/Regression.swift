@@ -82,10 +82,152 @@ struct Regression {
         check(LaunchPlist.loadedLabels(from: listing) == ["com.example.agent", "com.example.other"],
               "launchctl list output yields every loaded label")
 
+        // 启动项体检：失效项识别与「一键优化」筛选（只读纯函数，不动真实系统）
+        check(StartupAdvisor.advice(label: "com.example.gone", program: "/nonexistent/tool", programExists: false)
+              == .missingProgram, "startup item whose program disappeared is flagged")
+        check(StartupAdvisor.advice(label: "com.example.empty", program: StartupAdvisor.placeholderProgram, programExists: true)
+              == .emptyConfig, "plist without Program/ProgramArguments is flagged as empty config")
+        check(StartupAdvisor.advice(label: "com.apple.dock", program: "/usr/libexec/dock", programExists: true)
+              == .system, "Apple agents are kept out of optimization")
+        check(StartupAdvisor.advice(label: "com.google.keystone.agent", program: "/Library/Google/GoogleUpdater/Current/GoogleUpdater", programExists: true)
+              == .updater, "updater helpers are labelled as updater")
+        check(StartupAdvisor.advice(label: "com.focus.bot", program: "/bin/zsh", programExists: true)
+              == .normal, "ordinary user agents are not flagged")
+        let goneAgent = LaunchItem(id: "/tmp/gone.plist", label: "com.example.gone", scope: .userAgent,
+                                   path: "/tmp/gone.plist", program: "/nonexistent/tool", runAtLoad: true,
+                                   loaded: true, restoredFromDisabledStore: false, programExists: false)
+        check(goneAgent.isOptimizable, "user-level agent with a missing program is optimizable")
+        let parkedAgent = LaunchItem(id: "/tmp/parked.plist", label: "com.example.parked", scope: .userAgent,
+                                     path: "/tmp/parked.plist", program: "/nonexistent/tool", runAtLoad: true,
+                                     loaded: false, restoredFromDisabledStore: true, programExists: false)
+        check(!parkedAgent.isEnabled && !parkedAgent.isOptimizable,
+              "already-disabled agents are not counted as enabled or optimizable")
+        let rootAgent = LaunchItem(id: "/Library/LaunchDaemons/x.plist", label: "com.vendor.helper", scope: .daemon,
+                                   path: "/Library/LaunchDaemons/x.plist", program: "/nonexistent/tool",
+                                   runAtLoad: true, loaded: true, restoredFromDisabledStore: false, programExists: false)
+        check(!rootAgent.isOptimizable, "system-level agents are never offered for one-click optimization")
+
+        // 滑动决策：右滑删除、左滑保留、阈值内回弹
+        check(SwipeDecision.resolve(width: 120) == .delete, "right swipe past threshold deletes")
+        check(SwipeDecision.resolve(width: -120) == .keep, "left swipe past threshold keeps")
+        check(SwipeDecision.resolve(width: 40) == nil && SwipeDecision.resolve(width: -40) == nil,
+              "short swipes spring back without deciding")
+        check(SwipeDecision.resolve(width: SwipeDecision.threshold) == .delete
+              && SwipeDecision.resolve(width: -SwipeDecision.threshold) == .keep,
+              "threshold boundary triggers the decision")
+
+        // 滑动交互全面推广：各引擎的保留/单项删除语义
+        do {
+            let dupEngine = DuplicatesEngine()
+            let file = DuplicateFile(id: "/tmp/a.zip", path: "/tmp/a.zip", name: "a.zip", size: 10, modified: nil)
+            let keeper = DuplicateFile(id: "/tmp/b.zip", path: "/tmp/b.zip", name: "b.zip", size: 10, modified: nil)
+            dupEngine.groups = [DuplicateGroup(id: "g1", size: 10, files: [keeper, file], wastedOverride: nil)]
+            dupEngine.toggle(file.id)
+            dupEngine.keep(file)
+            check(!dupEngine.selected.contains(file.id) && dupEngine.kept.contains(file.id),
+                  "duplicates keep removes from selection and marks kept")
+            // 保留份永不被单项删除：keeper 的 trashOne 必须是空操作
+            dupEngine.trashOne(keeper)
+            check(dupEngine.groups.count == 1 && dupEngine.groups[0].files.count == 2,
+                  "keeper copy is never deleted by trashOne")
+            // 非 keeper 的 trashOne 在删除成功后重组组；这里模拟删除失败路径（文件本就不存在 → Remover 失败）
+            let before = dupEngine.groups
+            dupEngine.trashOne(file)
+            check(dupEngine.groups.count == before.count || dupEngine.groups.isEmpty,
+                  "trashOne either rebuilds groups or reports failure without corrupting state")
+
+            let devEngine = DevLeftoverEngine()
+            devEngine.toggleCache("c1")
+            devEngine.keepCache("c1")
+            check(!devEngine.selectedCaches.contains("c1") && devEngine.keptCaches.contains("c1"),
+                  "dev cache keep removes from selection and marks kept")
+            devEngine.toggleProject("p1")
+            devEngine.keepProject("p1")
+            check(!devEngine.selectedProjects.contains("p1") && devEngine.keptProjects.contains("p1"),
+                  "dev project keep removes from selection and marks kept")
+
+            let agentEngine = AgentProjectEngine()
+            let item = AgentCleanItem(path: "/tmp/x.log", source: "x.log", detail: "",
+                                      category: .residual, size: 4)
+            agentEngine.toggle(item.id)
+            agentEngine.keep(item)
+            check(!agentEngine.selected.contains(item.id) && agentEngine.kept.contains(item.id),
+                  "agent item keep removes from selection and marks kept")
+            check(AgentProjectEngine.isScatterFile("debug.log"),
+                  "agent engine stays functional after keep semantics added")
+        }
+
+        // 启动项可读命名：从解释器参数、App 包与已知工具反推真正的程序
+        check(StartupNaming.enclosingApp("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+              == "/Applications/Google Chrome.app", "app executable resolves to its .app bundle")
+        let chrome = StartupNaming.describe(label: "com.wb.chromecdp",
+                                            program: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                            arguments: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                                        "--remote-debugging-port=9222"])
+        check(chrome.name == "Google Chrome" && chrome.extraTag == "远程调试",
+              "Chrome agent is shown by app display name with debugging tag")
+        let relay = StartupNaming.describe(label: "com.agentrouter.relay", program: "/bin/zsh",
+                                           arguments: ["/bin/zsh", "/Users/sample/WorkBuddy/agentrouter-relay/start.sh"],
+                                           fileExists: { _ in true })
+        check(relay.name == "AgentRouter 中继" && relay.detail.hasSuffix("agentrouter-relay/start.sh"),
+              "shell launcher resolves to the script's project directory")
+        let zhihu = StartupNaming.describe(
+            label: "com.focus.zhihu-standalone.morning",
+            program: "/usr/bin/python3",
+            arguments: ["/usr/bin/python3", "/Users/sample/zhihu-ops-standalone/pipeline.py", "--slot", "上午档"],
+            fileExists: { _ in true })
+        check(zhihu.name == "知乎独立运营 · 上午档", "schedule suffix distinguishes repeated script agents")
+        let afternoon = StartupNaming.describe(
+            label: "com.focus.zhihu-standalone.afternoon",
+            program: "/usr/bin/python3",
+            arguments: ["/usr/bin/python3", "/Users/sample/zhihu-ops-standalone/pipeline.py", "--slot", "下午档"],
+            fileExists: { _ in true })
+        check(afternoon.name == "知乎独立运营 · 下午档", "afternoon token does not match the noon substring")
+        let caffeinate = StartupNaming.describe(label: "com.focus.caffeinate",
+                                                program: "/usr/bin/caffeinate",
+                                                arguments: ["/usr/bin/caffeinate", "-ims"])
+        check(caffeinate.name == "防止休眠 (caffeinate)", "known system tool gets a readable purpose")
+        let postgres = StartupNaming.describe(label: "sh.brew.postgresql@16",
+                                              program: "/opt/homebrew/opt/postgresql@16/bin/postgres",
+                                              arguments: ["/opt/homebrew/opt/postgresql@16/bin/postgres", "-D", "/opt/homebrew/var/postgresql@16"])
+        check(postgres.name == "PostgreSQL 16 数据库", "Homebrew service includes version and role")
+        let empty = StartupNaming.describe(label: "com.citrolabs.keystone.agent",
+                                           program: StartupAdvisor.placeholderProgram, arguments: [])
+        check(empty.name.contains("Keystone") && empty.detail == "未声明可执行程序",
+              "empty plist still shows a readable service name")
+        let namedItem = LaunchItem(id: "/tmp/agentrouter.plist", label: "com.agentrouter.relay",
+                                   scope: .userAgent, path: "/tmp/agentrouter.plist",
+                                   program: "/bin/zsh", runAtLoad: true, loaded: true,
+                                   restoredFromDisabledStore: false, programExists: true,
+                                   arguments: ["/bin/zsh", "/Users/sample/agentrouter-relay/start.sh"],
+                                   schedule: .login)
+        check(namedItem.schedule == .login && namedItem.displayName == "AgentRouter 中继",
+              "LaunchItem carries human-readable name and trigger schedule")
+        check(StartupNaming.describe(label: "com.example.timer", program: "/usr/bin/true",
+                                     arguments: [], workingDirectory: "",
+                                     fileExists: { _ in true }).name == "Example Timer",
+              "reverse-DNS label without a known app degrades to a readable name")
+
         // 清理目录：新增类别必须落在永久删除白名单内，且不能顺带放宽用户资料
         check(Set(CleanCatalog.categories.map(\.id)).count == CleanCatalog.categories.count,
               "clean categories keep unique identifiers")
         check(CleanCatalog.categories.count >= 24, "clean catalog keeps the expanded category coverage")
+        check(CleanCatalog.categories.contains { $0.id == "containerCaches" && $0.safe },
+              "sandbox app caches are safe regenerable targets")
+        check(CleanCatalog.categories.contains { $0.id == "appSupportCaches" && $0.safe },
+              "electron app support caches are safe regenerable targets")
+        check(CleanCatalog.categories.contains { $0.id == "runtimeEngines" && $0.explicitOnly },
+              "voice/model runtime engines require explicit opt-in")
+        check(CleanCatalog.categories.contains { $0.id == "rustupToolchains" && $0.explicitOnly },
+              "rust toolchains require explicit opt-in")
+        check(PathSafety.canDelete(NSHomeDirectory() + "/Library/Containers/com.example.app/Data/Library/Caches/foo"),
+              "container cache subtree is whitelisted")
+        check(PathSafety.canDelete(NSHomeDirectory() + "/Library/Containers/com.example.app/Data/tmp/bar"),
+              "container tmp subtree is whitelisted")
+        check(PathSafety.canDelete(NSHomeDirectory() + "/Library/Application Support/SomeApp/Cache"),
+              "application support cache leaf is whitelisted")
+        check(!PathSafety.canDelete(NSHomeDirectory() + "/Library/Application Support/SomeApp/Documents/doc.txt"),
+              "application support non-cache data stays protected")
         check(PathSafety.canDelete(NSHomeDirectory() + "/Library/Application Support/Code/Cache"),
               "VS Code cache directory is whitelisted for permanent deletion")
         check(PathSafety.canDelete(NSHomeDirectory() + "/Library/pnpm/store"),
@@ -107,6 +249,34 @@ struct Regression {
               "system files cannot reach the permanent deletion path")
         check(PathSafety.canTrash(NSHomeDirectory() + "/Desktop/note.txt"),
               "trash stays available for files the user picks under home")
+        check(PathSafety.isProtected(NSHomeDirectory() + "/.ssh/id_rsa"),
+              "credential files under .ssh stay recursively protected")
+        check(PathSafety.isProtected(NSHomeDirectory() + "/.gnupg/private-keys-v1.d/key"),
+              "credential files under .gnupg stay recursively protected")
+        check(!PathSafety.canTrash(NSHomeDirectory() + "/.ssh/id_rsa",
+                                   extraAllow: [NSHomeDirectory() + "/.ssh/id_rsa"]),
+              "explicit trash allow cannot bypass credential protection")
+        check(PathSafety.canTrash(NSHomeDirectory() + "/.ssh-backup/readme"),
+              "similarly named ordinary folders do not match the .ssh boundary")
+        check(!PathSafety.canTrash(NSHomeDirectory() + "/.Trash/old.txt"),
+              "items already inside Trash are not trashed again")
+        let deletionEscapeRoot = root.appendingPathComponent("delete-symlink-guard")
+        try fm.createDirectory(at: deletionEscapeRoot, withIntermediateDirectories: true)
+        let fakeCacheRoot = deletionEscapeRoot.appendingPathComponent("Library/Caches")
+        let protectedDocumentRoot = deletionEscapeRoot.appendingPathComponent("Documents")
+        try fm.createDirectory(at: fakeCacheRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: protectedDocumentRoot, withIntermediateDirectories: true)
+        let cacheAlias = fakeCacheRoot.appendingPathComponent("escape")
+        try fm.createSymbolicLink(at: cacheAlias, withDestinationURL: protectedDocumentRoot)
+        let escapedDocument = protectedDocumentRoot.appendingPathComponent("important.txt")
+        try Data("keep".utf8).write(to: escapedDocument)
+        let lexicalEscape = cacheAlias.appendingPathComponent("important.txt").path
+        check(PathSafety.canonicalPathPreservingFinalSymlink(lexicalEscape) == escapedDocument.path,
+              "permanent-delete validation resolves parent symlinks before checking scope")
+        let escapedRemoval = Remover.remove([lexicalEscape], mode: .permanent,
+                                            extraAllow: [fakeCacheRoot.path])
+        check(escapedRemoval.removed == 0 && fm.fileExists(atPath: escapedDocument.path),
+              "permanent extra allow cannot escape through a parent symlink")
         func file(_ name: String, bytes: Int) throws -> URL {
             let url = root.appendingPathComponent(name)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -443,6 +613,10 @@ struct Regression {
                                  withDestinationURL: URL(fileURLWithPath: NSHomeDirectory() + "/.ssh"))
         check(BlackHoleTrash.validationError(for: privateAlias.appendingPathComponent("unread-fixture")) != nil,
               "a parent alias cannot enter protected credentials")
+        check(BlackHoleTrash.validationError(for: URL(fileURLWithPath: NSHomeDirectory() + "/.ssh/id_rsa")) != nil,
+              "black hole reuses recursive .ssh protection")
+        check(BlackHoleTrash.validationError(for: URL(fileURLWithPath: NSHomeDirectory() + "/.gnupg/private.key")) != nil,
+              "black hole reuses recursive .gnupg protection")
         let anchor = dropRoot.appendingPathComponent("anchor.txt")
         try Data("Keep the target".utf8).write(to: anchor)
         let dropLink = dropRoot.appendingPathComponent("link-to-anchor")
@@ -502,6 +676,110 @@ struct Regression {
         ])
         check(dupes.keeper?.path == "/a/x.bin", "duplicate keeper is the oldest copy")
         check(dupes.wasted == 2_000, "wasted space counts every copy except the keeper")
+
+        // MARK: 相似图片（感知哈希）clean-room 验证
+        let sameHash = PerceptualHash.hammingDistance(0b1010, 0b1010)
+        let nearHash = PerceptualHash.hammingDistance(0b1010, 0b1011)
+        let farHash = PerceptualHash.hammingDistance(0b0000, 0b1111)
+        check(sameHash == 0 && nearHash == 1 && farHash == 4,
+              "perceptual hamming distance counts differing bits")
+        let photoClusters = SimilarPhotoScanner.cluster([
+            (hash: 0b0000_0000, index: 0), // 与 1 相差 1 位：相似
+            (hash: 0b0000_0001, index: 1),
+            (hash: 0b1111_1111, index: 2), // 与前者相差很远：独立
+            (hash: 0b1111_1110, index: 3), // 与 2 相差 1 位：相似
+        ], maxDistance: 1, window: 64)
+        check(photoClusters.count == 2 && photoClusters.allSatisfy { $0.count == 2 },
+              "perceptual clustering groups near-duplicate images and separates distant ones")
+        let variedWasted = DuplicateGroup(id: "sim", size: 100,
+                                          files: [DuplicateFile(id: "/a.jpg", path: "/a.jpg", name: "a", size: 100, modified: nil),
+                                                  DuplicateFile(id: "/b.png", path: "/b.png", name: "b", size: 900, modified: nil)],
+                                          wastedOverride: 900)
+        check(variedWasted.wasted == 900,
+              "similar-photo groups use actual reclaimable bytes across different sizes")
+        check(SimilarPhotoScanner.isImage("/tmp/photo.HEIC") && !SimilarPhotoScanner.isImage("/tmp/note.txt"),
+              "image filter recognises photo extensions by lowercase comparison")
+
+        // MARK: 云凭据永久排除（XicoClean 逆向取证）
+        check(PathSafety.isProtected(NSHomeDirectory() + "/.aws/credentials"),
+              "AWS credentials stay recursively protected")
+        check(PathSafety.isProtected(NSHomeDirectory() + "/.config/gcloud/application_default_credentials.json"),
+              "gcloud application credentials stay recursively protected")
+        check(PathSafety.isProtected(NSHomeDirectory() + "/.kube/config"),
+              "kube config stays recursively protected")
+        check(!PathSafety.canTrash(NSHomeDirectory() + "/.aws/credentials",
+                                   extraAllow: [NSHomeDirectory() + "/.aws/credentials"]),
+              "explicit allow cannot bypass cloud credential protection")
+        check(CleanCatalog.categories.contains { $0.id == "claudeProjects" && $0.explicitOnly },
+              "Claude Code project sessions require explicit opt-in")
+        check(CleanCatalog.categories.contains { $0.id == "localModelStores" && !$0.recommended },
+              "local model stores are not recommended by default")
+
+        // MARK: App 更新检查（clean-room）
+        check(AppVersion.compare("1.8.1", "1.8.1") == .orderedSame,
+              "identical app versions compare equal")
+        check(AppVersion.isNewer("1.9.0", than: "1.8.1"),
+              "app update detects a newer minor version")
+        check(!AppVersion.isNewer("1.8.0", than: "1.8.1"),
+              "app update rejects an older version")
+        check(AppVersion.isNewer("2.0", than: "1.99.9"),
+              "app update compares leading numeric components first")
+        let appcastXML = """
+        <?xml version="1.0"?>
+        <rss><channel>
+          <item><enclosure sparkle:version="1.8.1" sparkle:shortVersionString="1.8.1"/></item>
+          <item><enclosure sparkle:version="1.9.0" sparkle:shortVersionString="1.9.0"/></item>
+        </channel></rss>
+        """.data(using: .utf8)!
+        check(SparkleAppcastParser.latestVersion(in: appcastXML) == "1.9.0",
+              "appcast parser returns the highest Sparkle version")
+        check(SparkleAppcastParser.latestVersion(in: "<rss></rss>".data(using: .utf8)!) == nil,
+              "appcast parser returns nil when no version is present")
+
+        // MARK: 监控历史持久化与趋势
+        let monitorDir = root.appendingPathComponent("monitor").path
+        try fm.createDirectory(atPath: monitorDir, withIntermediateDirectories: true)
+        let monitorStore = MonitorHistoryStore(directory: monitorDir)
+        let monitorBase = Date().timeIntervalSince1970
+        var monitorSnapshot = SystemSnapshot()
+        monitorSnapshot.memUsedBytes = 4_000
+        monitorSnapshot.memTotalBytes = 10_000
+        monitorSnapshot.netOutBps = 512
+        for i in 0..<599 {
+            monitorSnapshot.cpuUsage = Double(i % 100)
+            monitorSnapshot.netInBps = Int64(i * 10)
+            monitorStore.record(monitorSnapshot,
+                                at: Date(timeIntervalSince1970: monitorBase - 7200 + Double(i) * 12))
+        }
+        check(monitorStore.counts().recent == 599,
+              "monitor history keeps one second-level record per sample")
+        check(monitorStore.counts().minute >= 100,
+              "minute buckets aggregate rapid samples into a compact long-term log")
+        let shortWindow = monitorStore.load(range: .m1, metric: .cpu,
+                                            at: Date(timeIntervalSince1970: monitorBase))
+        check(shortWindow.sampleCount <= 60 && !shortWindow.isEmpty,
+              "one-minute trend reads only the newest samples")
+        monitorSnapshot.cpuUsage = 50
+        monitorStore.record(monitorSnapshot, at: Date(timeIntervalSince1970: monitorBase + 12))
+        check(monitorStore.counts().recent < 599,
+              "second-level log is rolled over to the one-hour retention window")
+        let longWindow = monitorStore.load(range: .d7, metric: .cpu,
+                                           at: Date(timeIntervalSince1970: monitorBase + 12))
+        check(longWindow.sampleCount > 0 && longWindow.values.count <= 120,
+              "seven-day trend reads the minute-bucket log and stays bounded")
+
+        let historyPoints = (0..<101).map { i in
+            MonitorPoint(t: Double(i), cpu: Double(i) / 100, mem: 0.5,
+                         netIn: Double(i), netOut: 0)
+        }
+        let downsampled = MonitorAggregation.downsample(historyPoints, metric: .cpu, limit: 10)
+        check(downsampled.count == 10, "downsampling caps the trend at the requested point count")
+        check(abs((downsampled.first ?? -1) - 0.045) < 0.01
+              && abs((downsampled.last ?? -1) - 0.95) < 0.01,
+              "each downsampled bucket averages its raw samples")
+        let fullSeries = MonitorAggregation.series(historyPoints, metric: .cpu, limit: 200)
+        check(fullSeries.sampleCount == 101 && fullSeries.minValue == 0 && fullSeries.maxValue == 1,
+              "trend statistics cover every raw sample when no downsampling is needed")
 
         // MARK: 操作历史解析
         check(HistoryFormat.kind(for: "CLEAN") == .clean, "history recognises clean lines")
@@ -596,6 +874,97 @@ struct Regression {
         check(!UninstallEngine.matches("Others", bundleID: "", baseName: "Ot"),
               "uninstall ignores names shorter than three characters")
 
+        check(UninstallEngine.isApplicationPathAllowed("/Applications/Test.app"),
+              "uninstall accepts apps directly inside Applications")
+        check(!UninstallEngine.isApplicationPathAllowed(NSHomeDirectory() + "/Documents/Test.app"),
+              "uninstall refuses apps outside the two application roots")
+        let syntheticApp = InstalledApp(id: "/Applications/Test.app", name: "Test",
+                                        path: "/Applications/Test.app", bundleID: "com.example.test",
+                                        version: "1", size: 100, lastModified: .distantPast,
+                                        needsAuth: true)
+        var leftoversQueried = false
+        let failedUninstall = UninstallEngine.perform(
+            [syntheticApp],
+            terminate: { _ in },
+            trashApp: { _ in false },
+            adminRemove: { _ in throw NSError(domain: "test", code: 1) },
+            leftoversFinder: { _ in leftoversQueried = true; return [AppObject(path: "/tmp/residue", size: 10)] },
+            trashLeftover: { _ in true },
+            recordHistory: false
+        )
+        check(failedUninstall.failed == ["Test"] && !leftoversQueried,
+              "failed app removal never scans or removes its leftovers")
+
+        // 根权限 app（如 Office/百度网盘）：父目录可写使 needsAuth=false，
+        // 但 trashItem 仍会因 app 自身 root:wheel 失败；此时必须回退管理员删除，
+        // 不能因为预检说“不需要授权”就放弃卸载。
+        let rootOwnedApp = InstalledApp(id: "/Applications/Root.app", name: "Root",
+                                        path: "/Applications/Root.app", bundleID: "com.example.root",
+                                        version: "1", size: 100, lastModified: .distantPast,
+                                        needsAuth: false)
+        var adminFallbackCalled = false
+        let rootRemoval = UninstallEngine.perform(
+            [rootOwnedApp],
+            terminate: { _ in },
+            trashApp: { _ in false },
+            adminRemove: { _ in adminFallbackCalled = true },
+            leftoversFinder: { _ in [] },
+            trashLeftover: { _ in true },
+            recordHistory: false
+        )
+        check(adminFallbackCalled && rootRemoval.adminRemoved == 1 && rootRemoval.failed.isEmpty,
+              "trashed-failed app falls back to admin removal regardless of needsAuth preflight")
+
+        let residuals = [AppObject(path: NSHomeDirectory() + "/Library/Caches/one", size: 10),
+                         AppObject(path: NSHomeDirectory() + "/Library/Caches/two", size: 20)]
+        let partialUninstall = UninstallEngine.perform(
+            [syntheticApp],
+            terminate: { _ in },
+            trashApp: { _ in true },
+            adminRemove: { _ in },
+            leftoversFinder: { _ in residuals },
+            trashLeftover: { $0.hasSuffix("/one") },
+            recordHistory: false
+        )
+        check(partialUninstall.leftoverCount == 1 && partialUninstall.leftoverBytes == 10,
+              "uninstall counts only leftovers that actually reached Trash")
+        check(partialUninstall.leftoverFailed == 1 && partialUninstall.isWarning,
+              "uninstall reports leftovers that could not be moved")
+
+        let hostilePath = "/Applications/Bad ' \" $(touch nope) \\ name\n.app"
+        let invocation = Remover.adminRemovalInvocation(for: hostilePath)
+        check(invocation.executableURL.path == "/usr/bin/osascript" && invocation.arguments.last == hostilePath,
+              "administrator deletion passes the untouched path as one argv")
+        check(!invocation.arguments.dropLast().contains { $0.contains(hostilePath) },
+              "administrator deletion never interpolates the path into AppleScript")
+        var stillExists = true
+        do {
+            try Remover.adminRemove(hostilePath, run: { _ in 0 }, exists: { _ in stillExists })
+            check(false, "administrator deletion rejects a target that still exists")
+        } catch {
+            check(true, "administrator deletion rejects a target that still exists")
+        }
+        stillExists = false
+        var ranMissingTargetCommand = false
+        do {
+            try Remover.adminRemove(hostilePath,
+                                    run: { _ in ranMissingTargetCommand = true; return 0 },
+                                    exists: { _ in false })
+            check(false, "administrator deletion requires the target before running")
+        } catch {
+            check(!ranMissingTargetCommand, "administrator deletion requires the target before running")
+        }
+        var existenceChecks = 0
+        do {
+            try Remover.adminRemove(hostilePath, run: { _ in 0 }, exists: { _ in
+                existenceChecks += 1
+                return existenceChecks == 1
+            })
+            check(true, "administrator deletion succeeds only after disappearance is verified")
+        } catch {
+            check(false, "administrator deletion succeeds only after disappearance is verified")
+        }
+
         // MARK: 模块分组
         let grouped = ModuleGroup.all.flatMap(\.modules)
         check(grouped.count == Module.allCases.count && Set(grouped) == Set(Module.allCases),
@@ -609,8 +978,10 @@ struct Regression {
               "system diagnostics are reported but never removed by the tool")
         check(leftovers.first { $0.id == "updaterClones" }?.path == "/var/folders/xx/abcdef/X",
               "updater clone probe resolves to the per-user X directory")
-        check(leftovers.filter(\.isRemovable).allSatisfy { $0.kind == .adminStaging || $0.kind == .userTempClone },
-              "only staging and updater clones are offered for removal")
+        check(leftovers.contains { $0.id == "agentWorkspaces" && $0.kind == .agentData && $0.isRemovable },
+              "agent task workspaces are offered for per-item removal")
+        check(leftovers.filter(\.isRemovable).allSatisfy { $0.kind == .adminStaging || $0.kind == .userTempClone || $0.kind == .agentData },
+              "only staging, updater clones and agent data are offered for removal")
         check(leftovers.allSatisfy { $0.path.hasPrefix("/") },
               "system leftover paths stay absolute so they can be shown verbatim")
 
@@ -654,6 +1025,161 @@ struct Regression {
         check(!dense.isInflated, "ordinary file is not flagged as inflated")
 
         try? FileManager.default.removeItem(atPath: sparseRoot)
+
+        // MARK: Rake 逆向融合：孤儿扩展 / AI 资产 / 安全护栏 / 快照
+        let fakeHome = root.appendingPathComponent("rake-home").path
+        let vscodeExt = fakeHome + "/.vscode/extensions"
+        try? FileManager.default.createDirectory(atPath: vscodeExt + "/ms-python.python-2026.8.0",
+                                                 withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: vscodeExt + "/ms-python.python-2025.1.0",
+                                                 withIntermediateDirectories: true)
+        let extensionsJSON: [[String: Any]] = [[
+            "relativeLocation": "ms-python.python-2026.8.0",
+            "identifier": ["id": "ms-python.python"],
+        ]]
+        if let data = try? JSONSerialization.data(withJSONObject: extensionsJSON) {
+            try? data.write(to: URL(fileURLWithPath: vscodeExt + "/extensions.json"))
+        }
+        let detectedOrphans = OrphanExtensions.detect(home: fakeHome, sizeOf: { _ in 1024 })
+        check(detectedOrphans.count == 1, "only the superseded extension version is detected")
+        check(detectedOrphans.first?.name == "ms-python.python-2025.1.0", "live extension directory is never listed")
+        check(detectedOrphans.first?.editor == "VS Code", "orphan extension records its editor")
+        try? FileManager.default.removeItem(atPath: vscodeExt + "/extensions.json")
+        check(OrphanExtensions.detect(home: fakeHome).isEmpty, "missing extensions.json yields no orphan claims")
+
+        let assetsHome = root.appendingPathComponent("rake-assets").path
+        try? FileManager.default.createDirectory(atPath: assetsHome + "/.ollama/models",
+                                                 withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            atPath: assetsHome + "/Library/Application Support/Claude/vm_bundles",
+            withIntermediateDirectories: true)
+        let assets = AIAssets.detect(home: assetsHome, sizeOf: { _ in 4096 })
+        check(assets.count == 2, "only present AI assets are reported")
+        check(assets.allSatisfy { $0.size == 4096 }, "AI assets use the injected size")
+        check(assets.contains { $0.group == "本地模型" }, "local models are classified as manual-only")
+
+        // Rake KEEP：照片库按组件后缀保护，钥匙串/云盘/备份按子树保护
+        let realHome = NSHomeDirectory()
+        check(PathSafety.isProtected(realHome + "/Pictures/Trip.photoslibrary/originals"),
+              "a photo library is protected at any depth")
+        check(!PathSafety.canTrash(realHome + "/Pictures/Trip.photoslibrary"),
+              "a photo library is never sent to Trash")
+        check(PathSafety.isProtected(realHome + "/Library/Keychains/login.keychain-db"),
+              "keychains stay protected")
+        check(PathSafety.isProtected(realHome + "/Library/CloudStorage/iCloud Drive"),
+              "cloud storage stays protected")
+        check(PathSafety.isProtected(realHome + "/Library/Application Support/MobileSync/Backup"),
+              "iOS backups stay protected")
+
+        // 快照按天比对，前一天作基线，当天文件不参与
+        let snapshotDir = root.appendingPathComponent("rake-snapshots").path
+        DiskOverviewStore.directoryOverride = snapshotDir
+        DiskOverviewStore.save(day: "2026-11-20", map: ["npm": 100, "upd": 100])
+        let latest = DiskOverviewStore.loadLatest(before: "2026-11-21")
+        check(latest?.0 == "2026-11-20", "previous day snapshot is loaded")
+        check(latest?.1["npm"] == 100, "snapshot bytes round-trip")
+        check(DiskOverviewStore.loadLatest(before: "2026-11-20") == nil,
+              "today's snapshot is not used as baseline")
+        DiskOverviewStore.directoryOverride = nil
+
+        check(DiskLens.allCases.contains(.overview), "disk analysis exposes the whole-disk overview")
+        check(Module.allCases.count == 14, "dashboard, agent projects and the 12 original modules")
+        check(Module.allCases.contains(.agentProjects), "agent project analysis is reachable from the sidebar")
+        check(Module.allCases.contains(.dashboard), "dashboard is reachable as the home module")
+        for original in [Module.clean, .largeFiles, .duplicates, .analyze, .status, .optimize,
+                         .startup, .memory, .uninstall, .leftovers, .privacy, .history] {
+            check(Module.allCases.contains(original), "original module \(original.rawValue) still present")
+        }
+        check(ModuleGroup.all.first?.modules == [.dashboard], "dashboard leads the sidebar")
+
+        check(!Module.allCases.contains { $0.title.contains("专业版") },
+              "no paid or professional module remains in navigation")
+
+        // 智能体项目：项目标记、依赖签名、遗漏检查与安全文件分类
+        let agentProject = root.appendingPathComponent("agent-demo")
+        try fm.createDirectory(at: agentProject.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: agentProject.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: agentProject.appendingPathComponent("node_modules/pkg"), withIntermediateDirectories: true)
+        try "{\n  \"dependencies\": { \"@modelcontextprotocol/sdk\": \"1.0.0\" }\n}".write(
+            to: agentProject.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: agentProject.appendingPathComponent("package-lock.json"), atomically: true, encoding: .utf8)
+        try "# Agent demo".write(to: agentProject.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try "node_modules\n.env".write(to: agentProject.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "rules".write(to: agentProject.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        try "secret-but-never-read".write(to: agentProject.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        try "PUBLIC_EXAMPLE=".write(to: agentProject.appendingPathComponent(".env.example"), atomically: true, encoding: .utf8)
+        try "debug".write(to: agentProject.appendingPathComponent("debug.log"), atomically: true, encoding: .utf8)
+        try "history".write(to: agentProject.appendingPathComponent(".aider.chat.history.md"), atomically: true, encoding: .utf8)
+        try "dependency".write(to: agentProject.appendingPathComponent("node_modules/pkg/index.js"), atomically: true, encoding: .utf8)
+        let agentKids = try fm.contentsOfDirectory(atPath: agentProject.path)
+        let frameworks = AgentProjectEngine.agentFrameworks(at: agentProject, kids: agentKids)
+        check(frameworks.contains("Agent 指令"), "AGENTS.md identifies an agent project")
+        check(frameworks.contains("Claude Code"), ".claude identifies Claude Code")
+        check(frameworks.contains("MCP"), "MCP dependency identifies an agent project")
+        check(AgentProjectEngine.projectNotes(kids: agentKids, frameworks: frameworks).isEmpty,
+              "complete agent fixture has no missing-file warnings")
+        check(AgentProjectEngine.isScatterFile(".DS_Store"), "Finder metadata is a project scatter file")
+        check(AgentProjectEngine.isScatterFile("debug.log"), "project logs are listed for review")
+        check(!AgentProjectEngine.isScatterFile(".env"), "environment files are never scatter-cleaned")
+        check(!AgentProjectEngine.isScatterFile("Sources.swift"), "source code is never scatter-cleaned")
+        check(AgentProjectEngine.isProjectChatFile(".aider.chat.history.md"), "Aider chat history is recognized")
+        check(!DevLeftoverEngine.cacheDirNames.contains(".terraform"), "Terraform state is not treated as disposable cache")
+
+        let emptyChatHome = root.appendingPathComponent("empty-chat-home").path
+        let collectedAgent = AgentProjectEngine.collect(roots: [agentProject.path], home: emptyChatHome,
+                                                        sizeOf: { _ in 1024 })
+        check(collectedAgent.projects.count == 1, "agent collector returns the agent project")
+        check(collectedAgent.items.contains { $0.category == .residual && $0.path.hasSuffix("node_modules") },
+              "agent collector finds development dependencies")
+        check(collectedAgent.items.contains { $0.category == .scatter && $0.path.hasSuffix("debug.log") },
+              "agent collector finds project scatter")
+        check(collectedAgent.items.contains { $0.category == .chats && $0.path.hasSuffix(".aider.chat.history.md") },
+              "agent collector finds project-local chats")
+        check(!collectedAgent.items.contains { $0.path.hasSuffix(".env") }, "agent collector excludes environment secrets")
+
+        let chatHome = root.appendingPathComponent("chat-home")
+        let chatPaths = [
+            ".claude/projects/demo/session.jsonl",
+            ".claude/projects/demo/config.json",
+            ".codex/sessions/2026/12/session.jsonl",
+            ".codex/thread_history_1.sqlite",
+            ".codex/auth.json",
+            "Library/Application Support/Doubao/ClipboardTemp/paste.png",
+            "Library/Application Support/Doubao/chats/2026-12-15/demo/result.txt",
+        ]
+        for relative in chatPaths {
+            let url = chatHome.appendingPathComponent(relative)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "fixture".write(to: url, atomically: true, encoding: .utf8)
+        }
+        let chatItems = AgentProjectEngine.collectChatItems(home: chatHome.path, sizeOf: { _ in 128 })
+        check(chatItems.count == 5, "chat scanner finds sessions, attachment cache and chat work directory")
+        check(chatItems.allSatisfy { !$0.path.hasSuffix("config.json") && !$0.path.hasSuffix("auth.json") },
+              "chat scanner never claims agent configuration or credentials")
+        check(chatItems.contains { $0.path.hasSuffix("2026-12-15") && $0.needsReview },
+              "Doubao chat work directories require explicit review")
+        check(chatItems.contains { $0.path.hasSuffix("paste.png") && !$0.needsReview },
+              "clipboard attachment cache is separated from chat content")
+
+        // SWEEP_STARTUP_PROBE=1 只读打印本机用户级启动项的展示名称，便于核对命名效果
+        if ProcessInfo.processInfo.environment["SWEEP_STARTUP_PROBE"] == "1" {
+            let agents = NSHomeDirectory() + "/Library/LaunchAgents"
+            if let names = try? fm.contentsOfDirectory(atPath: agents) {
+                for name in names where name.hasSuffix(".plist") {
+                    let url = URL(fileURLWithPath: agents).appendingPathComponent(name)
+                    guard let parsed = LaunchPlist.parse(url: url) else { continue }
+                    let item = LaunchItem(id: url.path, label: parsed.label, scope: .userAgent,
+                                          path: url.path, program: parsed.program,
+                                          runAtLoad: parsed.runAtLoad, loaded: true,
+                                          restoredFromDisabledStore: false,
+                                          programExists: StartupAdvisor.programExists(parsed.program),
+                                          arguments: parsed.arguments,
+                                          workingDirectory: parsed.workingDirectory,
+                                          schedule: parsed.schedule)
+                    print("PROBE \(item.label) => \(item.displayName) [\(item.schedule.tag)] :: \(item.displayDetail)")
+                }
+            }
+        }
 
         print("\(checks - failures)/\(checks) checks passed")
         if failures > 0 { exit(1) }
