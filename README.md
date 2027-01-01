@@ -4,7 +4,7 @@
   <img src="docs/logo.jpg" alt="Sweep 图标" width="160">
 </p>
 
-> 参考 [Nivo](https://app.nivoclean.com)（Mole CLI 的商业壳）的产品思路，用 **Swift + SwiftUI** 做的本地原生桌面应用。无遥测、不联网，所有扫描与文件操作都在本机完成。
+> 参考 [Nivo](https://app.nivoclean.com)（Mole CLI 的商业壳）的产品思路，用 **Swift + SwiftUI** 做的本地原生桌面应用。无遥测、不上传任何数据：所有扫描与文件操作都在本机完成；唯一的联网动作是你在「卸载 → 检查更新」里主动点击后，抓取对应应用自己的官方更新源（只读，不安装、不上传）。
 
 <p align="center">
   <a href="https://github.com/kopbully/sweep/stargazers"><img src="https://img.shields.io/github/stars/kopbully/sweep?style=social" alt="Stars"></a>
@@ -125,7 +125,7 @@ Sweep 是一个 **完全在本机运行** 的 macOS 空间管家，把「腾空�
 4. **卸应用**：进「卸载」，本体连同 `~/Library` 残留一起进废纸篓，不留尾巴。
 5. **玩黑洞**：侧栏点「隐藏桌面黑洞」放出悬浮黑洞，从 Finder 把不要的文件拖进去——吸入、消失、进废纸篓。
 
-所有扫描与文件操作都在本机完成，无遥测。
+所有扫描与文件操作都在本机完成，无遥测、不上传数据；「卸载」模块的「检查更新」会在你主动点击时访问对应应用的官方更新源，仅此一项联网。
 
 参考 [Nivo](https://app.nivoclean.com)（Mole CLI 的商业壳）的产品思路，用 **Swift + SwiftUI** 做的一个本地原生桌面应用。十四个模块分六组：
 
@@ -528,7 +528,7 @@ CLI/桌面 agent 的残留不只躺在 `~/Library`——`~/.hermes`、`~/.opencl
 - **先展示后删除**：清理/卸载均要求逐项确认，删除前有确认弹窗。清理页使用独立的缓存范围验证与执行前重检。
 - **卸载走废纸篓**：应用本体和残留都移入 Trash，错误点击可恢复；缓存类为真正释放字节才永久删除。
 - **路径保护清单**：其他模块继续使用 `Common.swift` 的 `PathSafety`；清理页使用独立缓存白名单，仅允许列出的用户缓存根及其受检子路径。
-- **无遥测**：所有扫描本地完成，唯一"网络请求"是每个操作写本地日志（`~/Library/Logs/Sweep/operations.log`）。
+- **无遥测**：所有扫描本地完成，不上传任何数据；唯一联网是「卸载 → 检查更新」在你点击后抓取各应用自己的 Sparkle 更新源（只读、带超时，详见下方更新检查说明），每个操作只写本地日志（`~/Library/Logs/Sweep/operations.log`）。
 - **软链不跟随**：大小统计用 `URLDirectoryEnumerator` + `lstat`，硬链接在树内去重避免 uv/pnpm 目录双倍计数。
 
 ## 版本管理
